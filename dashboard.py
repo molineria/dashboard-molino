@@ -550,7 +550,7 @@ try:
 
     with tab_semanal:
         with tab_semanal:
-        render_gestion_semanal()
+            render_gestion_semanal()
 
     with tab_aumax:
         render_seccion_aumax(supabase)
