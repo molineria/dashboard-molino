@@ -549,11 +549,8 @@ try:
                 st.plotly_chart(px.pie(df_g, names="grano", values="toneladas", hole=0.4), width="stretch")
 
     with tab_semanal:
-        render_gestion_semanal(
-            supabase_url=SUPABASE_URL,
-            supabase_key=SUPABASE_KEY,
-            fecha_desde_plan="2026-10-31",
-        )
+        with tab_semanal:
+        render_gestion_semanal()
 
     with tab_aumax:
         render_seccion_aumax(supabase)
