@@ -97,7 +97,7 @@ def render_gestion_semanal(
 
     # --- BLOQUE 1: TRIGO ---
     st.markdown("### 1. Trigo — Avance vs. Plan")
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         "Trigo Real Acumulado",
         fmt_val(sem.get("trigo_real_acum_t"), "{:,.1f}", " t"),
@@ -108,13 +108,15 @@ def render_gestion_semanal(
         fmt_val(sem.get("plan_acum_dias_real_t"), "{:,.1f}", " t"),
         delta=fmt_val(sem.get("desvio_vs_dias_real_t"), "{:+,.1f}", " t"),
     )
-    c3.metric("Avance vs. Días Reales", fmt_pct(sem.get("avance_vs_dias_real"), 1))
-    c4.metric(
-        "Avance vs. Plan Semanal",
-        fmt_pct(sem.get("avance_vs_plan_sem"), 1),
-        help=f"Plan semanal: {fmt_val(sem.get('trigo_plan_sem_t'), '{:,.1f}', ' t')}",
+    c3.metric(
+        "Avance vs. Plan",
+        fmt_pct(sem.get("avance_vs_dias_real"), 1),
+        help=(
+            f"Vs. plan semanal: {fmt_pct(sem.get('avance_vs_plan_sem'), 1)} "
+            f"(Plan semanal: {fmt_val(sem.get('trigo_plan_sem_t'), '{:,.1f}', ' t')})"
+        ),
     )
-    c5.metric(
+    c4.metric(
         "Proyección de Cierre",
         fmt_val(sem.get("proyeccion_cierre_t"), "{:,.1f}", " t"),
         delta=fmt_pct(sem.get("cumpl_proy_pct"), 1),
@@ -122,27 +124,28 @@ def render_gestion_semanal(
 
     # --- BLOQUE 2: HORAS / PARADAS ---
     st.markdown("### 2. Horas de Molienda y Paradas")
-    h1, h2, h3, h4 = st.columns(4)
+    h1, h2, h3 = st.columns(3)
     h1.metric("Horas Plan", fmt_val(sem.get("horas_plan_h"), "{:,.1f}", " h"))
     h2.metric(
-        "Horas Reales",
+        "Horas Reales Marcha",
         fmt_val(sem.get("horas_reales_h"), "{:,.1f}", " h"),
         delta=fmt_val(sem.get("dif_horas_h"), "{:+,.1f}", " h"),
     )
-    h3.metric("Eventos No Programados", fmt_val(sem.get("eventos_min"), "{:,.0f}", " min"))
-    h4.metric("Tiempo Eventos (h)", fmt_val(sem.get("eventos_h"), "{:,.2f}", " h"))
-
-    eventos_det = sem.get("eventos_detalle")
-    if eventos_det:
-        st.dataframe(pd.DataFrame(eventos_det).fillna("—"), use_container_width=True, hide_index=True)
-    else:
-        st.caption("Eventos no programados cargados en la semana: —")
+    h3.metric(
+        "Tiempo Paradas",
+        fmt_val(sem.get("tiempo_paradas_h"), "{:,.2f}", " h"),
+        help="Acumulado de minutos de parada de producción diaria convertido a horas (min / 60).",
+    )
 
     # --- BLOQUE 3: HARINAS / EXTRACCIÓN ---
     st.markdown("### 3. Harinas, Subproductos y Extracción")
     e1, e2, e3, e4 = st.columns(4)
     e1.metric("Plan Harina Total", fmt_val(sem.get("plan_harina_total_t"), "{:,.1f}", " t"))
-    e2.metric("Real Harina Total", fmt_val(sem.get("real_harina_total_t"), "{:,.1f}", " t"))
+    e2.metric(
+        "Real Harina Total",
+        fmt_val(sem.get("real_harina_total_t"), "{:,.1f}", " t"),
+        help="Cortes 00:00 Aumax (3x0 + 4x0 + balanza 5 semolín, kg/1000) o valor cargado.",
+    )
     e3.metric("Meta Extracción", fmt_pct(sem.get("meta_extraccion"), 1))
     e4.metric(
         "Extracción Real",
