@@ -4,6 +4,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timezone, timedelta
 from supabase import create_client
+from vista_gestion_semanal import render_gestion_semanal
 
 st.set_page_config(page_title="Dashboard Molino de Trigo", layout="wide", page_icon="🌾")
 
@@ -155,7 +156,6 @@ def render_seccion_aumax(supabase_client):
         df_caud = df_caud.dropna(subset=["fecha_captura"]).copy()
 
     if not df_caud.empty:
-        # Conversión de kg/h a t/h (dividiendo por 1000)
         df_caud["ing_trg_th"] = pd.to_numeric(df_caud.get("caudal_ing_trg", 0), errors="coerce").fillna(0.0) / 1000.0
         df_caud["c_3x0_th"] = pd.to_numeric(df_caud.get("caudal_3x0", 0), errors="coerce").fillna(0.0) / 1000.0
         df_caud["c_4x0_th"] = pd.to_numeric(df_caud.get("caudal_4x0", 0), errors="coerce").fillna(0.0) / 1000.0
@@ -164,7 +164,6 @@ def render_seccion_aumax(supabase_client):
         col_tapera = "caudal_tapera" if "caudal_tapera" in df_caud.columns else "caudal_6"
         df_caud["c_tapera_th"] = pd.to_numeric(df_caud.get(col_tapera, 0), errors="coerce").fillna(0.0) / 1000.0
 
-        # Caudal B1 = suma de 3x0 + 4x0 + Semolín + Afrechillo + Tapera (t/h)
         df_caud["caudal_b1_th"] = (
             df_caud["c_3x0_th"]
             + df_caud["c_4x0_th"]
@@ -414,7 +413,7 @@ try:
     tab_diario, tab_acopio, tab_semanal, tab_aumax = st.tabs([
         "🏭 Producción Diaria & Turnos",
         "🌾 Stock Planta Acopio (Silos)",
-        "📊 Gestión Semanal (Plan vs Real · Envasado · Laboratorio)",
+        "📊 Gestión Semanal (Sáb–Vie · Sin Envasado)",
         "⚙️ Molino Aumax (Balanzas & Recetas)",
     ])
 
@@ -550,46 +549,11 @@ try:
                 st.plotly_chart(px.pie(df_g, names="grano", values="toneladas", hole=0.4), width="stretch")
 
     with tab_semanal:
-        if df_sem.empty:
-            st.info("Aún no hay datos sincronizados de Gestión Semanal.")
-        else:
-            hoy_iso = pd.Timestamp.now().strftime("%Y-%m-%d")
-
-            def fmt_sem(row):
-                ini, fin = str(row["inicio_sab"]), str(row["fin_vie"])
-                dias = float(pd.to_numeric(row.get("dias_dato_real"), errors="coerce") or 0)
-                est = f"🟢 En curso ({dias:g}d)" if ini <= hoy_iso <= fin else ("📅 Futura" if ini > hoy_iso else f"✅ Cerrada ({dias:g}d)")
-                return f"Sáb {pd.to_datetime(ini).strftime('%d/%m/%Y')} al Vie {pd.to_datetime(fin).strftime('%d/%m/%Y')} — {est}"
-
-            df_sem = df_sem.sort_values("inicio_sab", ascending=False).reset_index(drop=True)
-            df_sem["etiqueta"] = df_sem.apply(fmt_sem, axis=1)
-            sem_sel = st.selectbox("Seleccionar Semana Operativa", df_sem["etiqueta"].tolist())
-            sem = df_sem[df_sem["etiqueta"] == sem_sel].iloc[0]
-            ini_sel = sem["inicio_sab"]
-
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Trigo Molido / Obj.", f"{float(pd.to_numeric(sem.get('trigo_molido_t'), errors='coerce') or 0):,.1f} t", f"{float(pd.to_numeric(sem.get('cumplimiento_pct'), errors='coerce') or 0):.1f}%")
-            m2.metric("Horas Reales", f"{float(pd.to_numeric(sem.get('horas_reales_h'), errors='coerce') or 0):,.1f} h", f"Plan: {float(pd.to_numeric(sem.get('horas_plan_h'), errors='coerce') or 0):,.1f} h")
-            m3.metric("Extracción Real", f"{float(pd.to_numeric(sem.get('extraccion_real_pct'), errors='coerce') or 0):.2f}%")
-            m4.metric("Total Envasado", f"{float(pd.to_numeric(sem.get('envasado_total_t'), errors='coerce') or 0):,.2f} t")
-            pallets_val = pd.to_numeric(sem.get("pallets_reales_total"), errors="coerce")
-            m5.metric("Pallets Reales", f"{int(pallets_val) if pd.notna(pallets_val) else 0:,} plts")
-
-            col_l, col_e = st.columns([1.4, 1])
-            with col_l:
-                st.subheader("🧪 Calidad de Laboratorio")
-                df_ls = df_lab[df_lab["inicio_sab"] == ini_sel].copy() if not df_lab.empty else pd.DataFrame()
-                if not df_ls.empty:
-                    st.dataframe(df_ls[["producto", "parametro", "criterio", "promedio", "desvio", "estado"]], hide_index=True, width="stretch")
-                else:
-                    st.info("Sin registros de laboratorio para esta semana.")
-            with col_e:
-                st.subheader("⚠️ Eventos No Programados")
-                df_es = df_ev[df_ev["inicio_sab"] == ini_sel].copy() if not df_ev.empty else pd.DataFrame()
-                if not df_es.empty:
-                    st.dataframe(df_es[["evento", "motivo", "minutos"]], hide_index=True, width="stretch")
-                else:
-                    st.success("Sin eventos no programados en esta semana.")
+        render_gestion_semanal(
+            supabase_url=SUPABASE_URL,
+            supabase_key=SUPABASE_KEY,
+            fecha_desde_plan="2026-10-31",
+        )
 
     with tab_aumax:
         render_seccion_aumax(supabase)
