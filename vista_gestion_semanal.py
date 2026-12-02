@@ -13,12 +13,11 @@ def render_gestion_semanal(
     st.caption("Comparación Plan vs. Real consolidando Trigo, Horas/Paradas, Harinas/Extracción y Laboratorio (sin envasado).")
 
     data = consolidar_gestion_semanal(
-        ruta_excel_base=ruta_excel_base,
-        df_prod_diaria=df_prod_diaria,
-        df_aumax=df_aumax,
-        df_lab_semanal=df_lab_semanal,
-        fecha_desde_plan="2026-10-31",
-    )
+    df_prod_diaria=df_prod_diaria,
+    df_aumax=df_aumax,
+    df_lab_semanal=df_lab_semanal,
+    fecha_desde_plan="2026-10-31",
+)
     df_sem = data["resumen_semanal"]
     df_lab_all = data["laboratorio_semanal"]
 
