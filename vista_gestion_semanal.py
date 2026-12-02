@@ -1,28 +1,52 @@
+import os
 import pandas as pd
 import streamlit as st
 from gestion_semanal_data import consolidar_gestion_semanal, fmt_val, fmt_pct
 
+SUPABASE_URL_DEFAULT = "https://wyvnwrvumqpztsjyhcgx.supabase.co"
+SUPABASE_KEY_DEFAULT = "sb_publishable_sXggrAG_UTWzoN_XPWL_fg_AW80e0Tc"
+
+
+def _resolver_credenciales_supabase(supabase_url: str | None, supabase_key: str | None):
+    url = supabase_url
+    key = supabase_key
+    if not url:
+        try:
+            url = st.secrets.get("SUPABASE_URL") or st.secrets.get("supabase_url")
+        except Exception:
+            url = None
+    if not key:
+        try:
+            key = st.secrets.get("SUPABASE_KEY") or st.secrets.get("supabase_key")
+        except Exception:
+            key = None
+    url = url or os.environ.get("SUPABASE_URL") or SUPABASE_URL_DEFAULT
+    key = key or os.environ.get("SUPABASE_KEY") or SUPABASE_KEY_DEFAULT
+    return url, key
+
 
 def render_gestion_semanal(
-    ruta_excel_base: str = "",
-    df_prod_diaria: pd.DataFrame | None = None,
-    df_aumax: pd.DataFrame | None = None,
-    df_lab_semanal: pd.DataFrame | None = None,
+    supabase_url: str | None = None,
+    supabase_key: str | None = None,
+    fecha_desde_plan: str = "2026-10-31",
+    incluir_aumax_totales: bool = True,
 ):
     st.subheader("Gestión Semanal (Sáb–Vie)")
     st.caption("Comparación Plan vs. Real consolidando Trigo, Horas/Paradas, Harinas/Extracción y Laboratorio (sin envasado).")
 
-    data = consolidar_gestion_semanal(
-        df_prod_diaria=df_prod_diaria,
-        df_aumax=df_aumax,
-        df_lab_semanal=df_lab_semanal,
-        fecha_desde_plan="2026-10-31",
-    )
-    df_sem = data["resumen_semanal"]
-    df_lab_all = data["laboratorio_semanal"]
+    url_final, key_final = _resolver_credenciales_supabase(supabase_url, supabase_key)
 
-    if df_sem.empty:
-        st.info("No hay semanas con plan cargado a partir del 2026-10-31.")
+    data = consolidar_gestion_semanal(
+        supabase_url=url_final,
+        supabase_key=key_final,
+        fecha_desde_plan=fecha_desde_plan,
+        incluir_aumax_totales=incluir_aumax_totales,
+    )
+    df_sem = data.get("resumen_semanal", pd.DataFrame())
+    df_lab_all = data.get("laboratorio_semanal", pd.DataFrame())
+
+    if df_sem is None or df_sem.empty:
+        st.info(f"No hay semanas con plan cargado a partir del {fecha_desde_plan}.")
         return
 
     semanas = df_sem["inicio_sab"].tolist()
@@ -39,44 +63,49 @@ def render_gestion_semanal(
     # --- BLOQUE 1: TRIGO ---
     st.markdown("### 1. Trigo — Avance vs. Plan")
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Trigo Real Acumulado", fmt_val(sem["trigo_real_acum_t"], "{:,.1f}", " t"), help=f"Fuente: {sem['fuente_trigo']}")
-    c2.metric("Plan Acum. Días Reales", fmt_val(sem["plan_acum_dias_real_t"], "{:,.1f}", " t"), delta=fmt_val(sem["desvio_vs_dias_real_t"], "{:+,.1f}", " t"))
-    c3.metric("Avance vs. Días Reales", fmt_pct(sem["avance_vs_dias_real"], 1))
-    c4.metric("Avance vs. Plan Semanal", fmt_pct(sem["avance_vs_plan_sem"], 1), help=f"Plan semanal: {fmt_val(sem['trigo_plan_sem_t'], '{:,.1f}', ' t')}")
-    c5.metric("Proyección de Cierre", fmt_val(sem["proyeccion_cierre_t"], "{:,.1f}", " t"), delta=fmt_pct(sem["cumpl_proy_pct"], 1))
+    c1.metric("Trigo Real Acumulado", fmt_val(sem.get("trigo_real_acum_t"), "{:,.1f}", " t"), help=f"Fuente: {sem.get('fuente_trigo', '—')}")
+    c2.metric("Plan Acum. Días Reales", fmt_val(sem.get("plan_acum_dias_real_t"), "{:,.1f}", " t"), delta=fmt_val(sem.get("desvio_vs_dias_real_t"), "{:+,.1f}", " t"))
+    c3.metric("Avance vs. Días Reales", fmt_pct(sem.get("avance_vs_dias_real"), 1))
+    c4.metric("Avance vs. Plan Semanal", fmt_pct(sem.get("avance_vs_plan_sem"), 1), help=f"Plan semanal: {fmt_val(sem.get('trigo_plan_sem_t'), '{:,.1f}', ' t')}")
+    c5.metric("Proyección de Cierre", fmt_val(sem.get("proyeccion_cierre_t"), "{:,.1f}", " t"), delta=fmt_pct(sem.get("cumpl_proy_pct"), 1))
 
     # --- BLOQUE 2: HORAS / PARADAS ---
     st.markdown("### 2. Horas de Molienda y Paradas")
     h1, h2, h3, h4 = st.columns(4)
-    h1.metric("Horas Plan", fmt_val(sem["horas_plan_h"], "{:,.1f}", " h"))
-    h2.metric("Horas Reales", fmt_val(sem["horas_reales_h"], "{:,.1f}", " h"), delta=fmt_val(sem["dif_horas_h"], "{:+,.1f}", " h"))
-    h3.metric("Eventos No Programados", fmt_val(sem["eventos_min"], "{:,.0f}", " min"))
-    h4.metric("Tiempo Eventos (h)", fmt_val(sem["eventos_h"], "{:,.2f}", " h"))
+    h1.metric("Horas Plan", fmt_val(sem.get("horas_plan_h"), "{:,.1f}", " h"))
+    h2.metric("Horas Reales", fmt_val(sem.get("horas_reales_h"), "{:,.1f}", " h"), delta=fmt_val(sem.get("dif_horas_h"), "{:+,.1f}", " h"))
+    h3.metric("Eventos No Programados", fmt_val(sem.get("eventos_min"), "{:,.0f}", " min"))
+    h4.metric("Tiempo Eventos (h)", fmt_val(sem.get("eventos_h"), "{:,.2f}", " h"))
 
-    if sem["eventos_detalle"]:
-        st.dataframe(pd.DataFrame(sem["eventos_detalle"]), use_container_width=True, hide_index=True)
+    eventos_det = sem.get("eventos_detalle")
+    if eventos_det:
+        st.dataframe(pd.DataFrame(eventos_det).fillna("—"), use_container_width=True, hide_index=True)
     else:
         st.caption("Eventos no programados cargados en la semana: —")
 
     # --- BLOQUE 3: HARINAS / EXTRACCIÓN ---
     st.markdown("### 3. Harinas, Subproductos y Extracción")
     e1, e2, e3, e4 = st.columns(4)
-    e1.metric("Plan Harina Total", fmt_val(sem["plan_harina_total_t"], "{:,.1f}", " t"))
-    e2.metric("Real Harina Total", fmt_val(sem["real_harina_total_t"], "{:,.1f}", " t"))
-    e3.metric("Meta Extracción", fmt_pct(sem["meta_extraccion"], 1))
-    e4.metric("Extracción Real", fmt_pct(sem["extraccion_real"], 1), delta=fmt_pct(sem["desvio_extraccion"], 1, con_signo=True))
+    e1.metric("Plan Harina Total", fmt_val(sem.get("plan_harina_total_t"), "{:,.1f}", " t"))
+    e2.metric("Real Harina Total", fmt_val(sem.get("real_harina_total_t"), "{:,.1f}", " t"))
+    e3.metric("Meta Extracción", fmt_pct(sem.get("meta_extraccion"), 1))
+    e4.metric("Extracción Real", fmt_pct(sem.get("extraccion_real"), 1), delta=fmt_pct(sem.get("desvio_extraccion"), 1, con_signo=True))
 
+    productos_sem = sem.get("productos_semana") or []
     df_prod = pd.DataFrame([
         {
-            "Producto / Subproducto": p["producto"],
-            "Plan (t)": fmt_val(p["plan_t"], "{:,.1f}"),
-            "Real (t)": fmt_val(p["real_t"], "{:,.1f}"),
-            "Desvío (t)": fmt_val(p["desvio_t"], "{:+,.1f}"),
-            "Cumpl. %": fmt_pct(p["cumpl"], 1),
+            "Producto / Subproducto": p.get("producto", "—"),
+            "Plan (t)": fmt_val(p.get("plan_t"), "{:,.1f}"),
+            "Real (t)": fmt_val(p.get("real_t"), "{:,.1f}"),
+            "Desvío (t)": fmt_val(p.get("desvio_t"), "{:+,.1f}"),
+            "Cumpl. %": fmt_pct(p.get("cumpl"), 1),
         }
-        for p in sem["productos_semana"]
+        for p in productos_sem
     ])
-    st.dataframe(df_prod, use_container_width=True, hide_index=True)
+    if not df_prod.empty:
+        st.dataframe(df_prod, use_container_width=True, hide_index=True)
+    else:
+        st.caption("Productos y subproductos de la semana: —")
 
     # --- BLOQUE 4: LABORATORIO ---
     st.markdown("### 4. Calidad de Laboratorio (Semanal)")
