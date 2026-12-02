@@ -1,7 +1,7 @@
-from datetime import datetime, date, timedelta
+from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
-from supabase import create_client, Client
+from supabase import Client, create_client
 
 SUPABASE_URL = "https://wyvnwrvumqpztsjyhcgx.supabase.co"
 SUPABASE_KEY = "sb_publishable_sXggrAG_UTWzoN_XPWL_fg_AW80e0Tc"
@@ -94,6 +94,109 @@ def _leer_tabla_supabase(client: Client, tabla: str, fecha_desde: str | None = N
     return pd.DataFrame(filas)
 
 
+def _calcular_harina_corte_00_por_semana(df_aumax: pd.DataFrame) -> dict[str, dict[str, float]]:
+    """
+    Calcula diferencias diarias en cortes de 00:00 (en kg -> convertidas a toneladas)
+    para 3x0, 4x0 y balanza 5 (semolín), agrupadas por inicio_sab (Sáb-Vie).
+    """
+    vacio = {}
+    if df_aumax is None or df_aumax.empty or "fecha_registro" not in df_aumax.columns:
+        return vacio
+
+    df = df_aumax.copy()
+    dt_series = pd.to_datetime(df["fecha_registro"], errors="coerce", utc=True)
+    df = df[dt_series.notna()].copy()
+    if df.empty:
+        return vacio
+
+    # Hora local de planta (UTC-3)
+    dt_local = dt_series.loc[df.index].dt.tz_convert("America/Argentina/Buenos_Aires").dt.tz_localize(None)
+    df["dt_local"] = dt_local
+    df["fecha_dia"] = df["dt_local"].dt.date
+    df["segundos_dia"] = (
+        df["dt_local"].dt.hour * 3600 + df["dt_local"].dt.minute * 60 + df["dt_local"].dt.second
+    )
+    df = df.sort_values("dt_local")
+
+    # Elegir por cada día la lectura más cercana a las 00:00:00
+    df["dist_00"] = (df["segundos_dia"] - 86400).abs().clip(upper=df["segundos_dia"])
+    cortes_00 = (
+        df.sort_values(["fecha_dia", "dist_00", "dt_local"])
+        .groupby("fecha_dia", as_index=False)
+        .first()
+        .sort_values("fecha_dia")
+        .reset_index(drop=True)
+    )
+
+    if cortes_00.empty:
+        return vacio
+
+    cols_balanzas = {
+        "3x0": "total_blz_3x0",
+        "4x0": "total_blz_4x0",
+        "semolin": "total_balanza_5",
+    }
+
+    for clave, col in cols_balanzas.items():
+        if col in cortes_00.columns:
+            serie_num = pd.to_numeric(cortes_00[col], errors="coerce")
+            diff_kg = serie_num.diff()
+            # Ignorar caídas por puesta a cero o reseteo de totalizador
+            diff_kg = diff_kg.where(diff_kg >= 0, np.nan)
+            cortes_00[f"t_{clave}"] = diff_kg / 1000.0
+        else:
+            cortes_00[f"t_{clave}"] = np.nan
+
+    cortes_00["inicio_sab"] = cortes_00["fecha_dia"].apply(obtener_inicio_sabado)
+    cortes_00 = cortes_00[cortes_00["inicio_sab"].notna()]
+
+    resultado: dict[str, dict[str, float]] = {}
+    for sab, grp in cortes_00.groupby("inicio_sab"):
+        t_3x0 = grp["t_3x0"].sum(min_count=1)
+        t_4x0 = grp["t_4x0"].sum(min_count=1)
+        t_sem = grp["t_semolin"].sum(min_count=1)
+
+        # Total harina: suma de componentes disponibles en kg/1000
+        componentes = [v for v in (t_3x0, t_4x0, t_sem) if pd.notna(v)]
+        t_harina_total = float(sum(componentes)) if componentes else np.nan
+
+        resultado[str(sab)] = {
+            "harina_total_00_t": t_harina_total,
+            "semolin_00_t": float(t_sem) if pd.notna(t_sem) else np.nan,
+        }
+
+    return resultado
+
+
+def _acumular_paradas_semana_h(
+    client: Client,
+    sab: str,
+    vie: str,
+    fallback_h: float,
+) -> float:
+    """
+    Acumula minutos de parada de producción diaria en [sab, vie] y devuelve horas (min / 60).
+    Si no hay tabla/columna diaria configurada o no hay filas, usa fallback_h.
+    """
+    posibles_tablas = [
+        ("produccion_diaria", "fecha", "minutos_parada"),
+        ("registro_produccion_diaria", "fecha", "minutos_parada"),
+        ("produccion_horaria", "fecha", "minutos"),
+    ]
+    for tabla, col_fecha, col_min in posibles_tablas:
+        try:
+            resp = client.table(tabla).select(f"{col_fecha},{col_min}").gte(col_fecha, sab).lte(col_fecha, vie).execute()
+            filas = resp.data or []
+            if filas:
+                df_p = pd.DataFrame(filas)
+                mins = pd.to_numeric(df_p.get(col_min), errors="coerce").dropna()
+                if not mins.empty:
+                    return float(mins.sum()) / 60.0
+        except Exception:
+            continue
+    return fallback_h
+
+
 def consolidar_gestion_semanal(
     supabase_url: str | None = None,
     supabase_key: str | None = None,
@@ -105,7 +208,7 @@ def consolidar_gestion_semanal(
       - poc_gestion_semanal
       - poc_eventos_semanales
       - poc_laboratorio_semanal
-      - aumax_registros_totales (opcional, de apoyo)
+      - aumax_registros_totales (cortes 00:00 en kg -> t)
     """
     client = _get_supabase_client(supabase_url, supabase_key)
 
@@ -130,10 +233,13 @@ def consolidar_gestion_semanal(
         df_lab["inicio_sab"] = df_lab["inicio_sab"].apply(obtener_inicio_sabado)
 
     df_aumax = pd.DataFrame()
+    corte_00_por_sem: dict[str, dict[str, float]] = {}
     if incluir_aumax_totales:
         df_aumax = _leer_tabla_supabase(client, "aumax_registros_totales", fecha_desde=fecha_desde_plan)
-        if not df_aumax.empty and "inicio_sab" in df_aumax.columns:
-            df_aumax["inicio_sab"] = df_aumax["inicio_sab"].apply(obtener_inicio_sabado)
+        if not df_aumax.empty:
+            if "inicio_sab" in df_aumax.columns:
+                df_aumax["inicio_sab"] = df_aumax["inicio_sab"].apply(obtener_inicio_sabado)
+            corte_00_por_sem = _calcular_harina_corte_00_por_semana(df_aumax)
 
     filas = []
     for _, row in df_gest.iterrows():
@@ -211,19 +317,18 @@ def consolidar_gestion_semanal(
         if np.isnan(eventos_h) and not np.isnan(eventos_min):
             eventos_h = eventos_min / 60.0
 
-        eventos_detalle = []
-        if not df_ev.empty:
-            ev_sem = df_ev[df_ev["inicio_sab"] == sab]
-            for _, ev_r in ev_sem.iterrows():
-                eventos_detalle.append({
-                    "evento": str(ev_r.get("evento") or "SIN ESPECIFICAR").strip(),
-                    "motivo": str(ev_r.get("motivo") or "—").strip() or "—",
-                    "minutos": _to_float(ev_r.get("minutos")),
-                })
+        tiempo_paradas_h = _acumular_paradas_semana_h(client, sab, vie, fallback_h=eventos_h)
 
         # --- BLOQUE 3: HARINAS / EXTRACCIÓN (sin envasado) ---
+        datos_00 = corte_00_por_sem.get(sab, {})
+        harina_00_t = datos_00.get("harina_total_00_t", np.nan)
+        semolin_00_t = datos_00.get("semolin_00_t", np.nan)
+
         plan_harina_total = _to_float(row.get("plan_harina_total_t"))
         real_harina_total = _to_float(row.get("real_harina_total_t"))
+        if np.isnan(real_harina_total):
+            real_harina_total = harina_00_t
+
         meta_extraccion = _to_float(row.get("meta_extraccion_pct"))
         extraccion_real = _to_float(row.get("extraccion_real_pct"))
         if np.isnan(extraccion_real):
@@ -236,19 +341,21 @@ def consolidar_gestion_semanal(
         )
 
         productos_semana = []
-        for etiqueta, col_plan, col_real in [
-            ("3/0 total", "plan_30_total_t", None),
-            ("3/0 pasta", "plan_30_pasta_t", "real_30_pasta_t"),
-            ("3/0 pan", "plan_30_pan_t", "real_30_pan_t"),
-            ("4/0", "plan_40_t", "real_40_t"),
-            ("TP", "plan_tp_t", "real_tp_t"),
-            ("Semolín", "plan_semolin_t", "real_semolin_t"),
-            ("Salvado grueso", "plan_salvado_grueso_t", None),
-            ("Salvado fino", "plan_salvado_fino_t", None),
-            ("Semita", "plan_semita_t", None),
+        for etiqueta, col_plan, col_real, fallback_real in [
+            ("3/0 total", "plan_30_total_t", None, np.nan),
+            ("3/0 pasta", "plan_30_pasta_t", "real_30_pasta_t", np.nan),
+            ("3/0 pan", "plan_30_pan_t", "real_30_pan_t", np.nan),
+            ("4/0", "plan_40_t", "real_40_t", np.nan),
+            ("TP", "plan_tp_t", "real_tp_t", np.nan),
+            ("Semolín", "plan_semolin_t", "real_semolin_t", semolin_00_t),
+            ("Salvado grueso", "plan_salvado_grueso_t", None, np.nan),
+            ("Salvado fino", "plan_salvado_fino_t", None, np.nan),
+            ("Semita", "plan_semita_t", None, np.nan),
         ]:
             p_val = _to_float(row.get(col_plan)) if col_plan else np.nan
             r_val = _to_float(row.get(col_real)) if col_real else np.nan
+            if np.isnan(r_val):
+                r_val = fallback_real
             desv_p = (r_val - p_val) if (not np.isnan(r_val) and not np.isnan(p_val)) else np.nan
             cumpl_p = _seguro_div(r_val, p_val)
             productos_semana.append({
@@ -278,9 +385,7 @@ def consolidar_gestion_semanal(
             "horas_plan_h": horas_plan,
             "horas_reales_h": horas_reales,
             "dif_horas_h": dif_horas,
-            "eventos_min": eventos_min,
-            "eventos_h": eventos_h,
-            "eventos_detalle": eventos_detalle,
+            "tiempo_paradas_h": tiempo_paradas_h,
             # Harinas / Extracción
             "plan_harina_total_t": plan_harina_total,
             "real_harina_total_t": real_harina_total,
