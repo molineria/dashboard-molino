@@ -97,7 +97,7 @@ def _leer_tabla_supabase(client: Client, tabla: str, fecha_desde: str | None = N
 def _calcular_harina_corte_00_por_semana(df_aumax: pd.DataFrame) -> dict[str, dict[str, float]]:
     """
     Calcula diferencias diarias en cortes de 00:00 (en kg -> convertidas a toneladas)
-    para 3x0, 4x0 y balanza 5 (semolín), agrupadas por inicio_sab (Sáb-Vie).
+    para 3x0, 4x0, balanza 5 (semolín) y afrechillo, agrupadas por inicio_sab (Sáb-Vie).
     """
     vacio = {}
     if df_aumax is None or df_aumax.empty or "fecha_registro" not in df_aumax.columns:
@@ -109,7 +109,6 @@ def _calcular_harina_corte_00_por_semana(df_aumax: pd.DataFrame) -> dict[str, di
     if df.empty:
         return vacio
 
-    # Hora local de planta (UTC-3)
     dt_local = dt_series.loc[df.index].dt.tz_convert("America/Argentina/Buenos_Aires").dt.tz_localize(None)
     df["dt_local"] = dt_local
     df["fecha_dia"] = df["dt_local"].dt.date
@@ -118,7 +117,6 @@ def _calcular_harina_corte_00_por_semana(df_aumax: pd.DataFrame) -> dict[str, di
     )
     df = df.sort_values("dt_local")
 
-    # Elegir por cada día la lectura más cercana a las 00:00:00
     df["dist_00"] = (df["segundos_dia"] - 86400).abs().clip(upper=df["segundos_dia"])
     cortes_00 = (
         df.sort_values(["fecha_dia", "dist_00", "dt_local"])
@@ -135,13 +133,13 @@ def _calcular_harina_corte_00_por_semana(df_aumax: pd.DataFrame) -> dict[str, di
         "3x0": "total_blz_3x0",
         "4x0": "total_blz_4x0",
         "semolin": "total_balanza_5",
+        "afrechillo": "total_blz_afrch",
     }
 
     for clave, col in cols_balanzas.items():
         if col in cortes_00.columns:
             serie_num = pd.to_numeric(cortes_00[col], errors="coerce")
             diff_kg = serie_num.diff()
-            # Ignorar caídas por puesta a cero o reseteo de totalizador
             diff_kg = diff_kg.where(diff_kg >= 0, np.nan)
             cortes_00[f"t_{clave}"] = diff_kg / 1000.0
         else:
@@ -155,14 +153,17 @@ def _calcular_harina_corte_00_por_semana(df_aumax: pd.DataFrame) -> dict[str, di
         t_3x0 = grp["t_3x0"].sum(min_count=1)
         t_4x0 = grp["t_4x0"].sum(min_count=1)
         t_sem = grp["t_semolin"].sum(min_count=1)
+        t_afr = grp["t_afrechillo"].sum(min_count=1)
 
-        # Total harina: suma de componentes disponibles en kg/1000
         componentes = [v for v in (t_3x0, t_4x0, t_sem) if pd.notna(v)]
         t_harina_total = float(sum(componentes)) if componentes else np.nan
 
         resultado[str(sab)] = {
             "harina_total_00_t": t_harina_total,
+            "t_3x0_00_t": float(t_3x0) if pd.notna(t_3x0) else np.nan,
+            "t_4x0_00_t": float(t_4x0) if pd.notna(t_4x0) else np.nan,
             "semolin_00_t": float(t_sem) if pd.notna(t_sem) else np.nan,
+            "afrechillo_00_t": float(t_afr) if pd.notna(t_afr) else np.nan,
         }
 
     return resultado
@@ -322,7 +323,10 @@ def consolidar_gestion_semanal(
         # --- BLOQUE 3: HARINAS / EXTRACCIÓN (sin envasado) ---
         datos_00 = corte_00_por_sem.get(sab, {})
         harina_00_t = datos_00.get("harina_total_00_t", np.nan)
+        t_3x0_00_t = datos_00.get("t_3x0_00_t", np.nan)
+        t_4x0_00_t = datos_00.get("t_4x0_00_t", np.nan)
         semolin_00_t = datos_00.get("semolin_00_t", np.nan)
+        afrechillo_00_t = datos_00.get("afrechillo_00_t", np.nan)
 
         plan_harina_total = _to_float(row.get("plan_harina_total_t"))
         real_harina_total = _to_float(row.get("real_harina_total_t"))
@@ -342,12 +346,13 @@ def consolidar_gestion_semanal(
 
         productos_semana = []
         for etiqueta, col_plan, col_real, fallback_real in [
-            ("3/0 total", "plan_30_total_t", None, np.nan),
+            ("3/0 total", "plan_30_total_t", "real_30_total_t", t_3x0_00_t),
             ("3/0 pasta", "plan_30_pasta_t", "real_30_pasta_t", np.nan),
             ("3/0 pan", "plan_30_pan_t", "real_30_pan_t", np.nan),
-            ("4/0", "plan_40_t", "real_40_t", np.nan),
+            ("4/0", "plan_40_t", "real_40_t", t_4x0_00_t),
             ("TP", "plan_tp_t", "real_tp_t", np.nan),
             ("Semolín", "plan_semolin_t", "real_semolin_t", semolin_00_t),
+            ("Afrechillo", "plan_afrechillo_t", "real_afrechillo_t", afrechillo_00_t),
             ("Salvado grueso", "plan_salvado_grueso_t", None, np.nan),
             ("Salvado fino", "plan_salvado_fino_t", None, np.nan),
             ("Semita", "plan_semita_t", None, np.nan),
