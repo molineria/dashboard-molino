@@ -119,23 +119,17 @@ def render_seccion_aumax(supabase_client):
     )
     df_tot = pd.DataFrame(q_tot.data or [])
 
-    q_corte = (
-        supabase_client.table("v_aumax_corte_00hs")
-        .select("*")
-        .order("fecha_corte", desc=True)
-        .limit(10)
-        .execute()
-    )
-    df_corte = pd.DataFrame(q_corte.data or [])
-
-    q_rec = (
-        supabase_client.table("aumax_diferencia_receta")
-        .select("*")
-        .order("fecha_evento_actual", desc=True)
-        .limit(200)
-        .execute()
-    )
-    df_rec_all = pd.DataFrame(q_rec.data or [])
+    try:
+        q_corte = (
+            supabase_client.table("v_aumax_corte_00hs")
+            .select("*")
+            .order("fecha_corte", desc=True)
+            .limit(365)
+            .execute()
+        )
+        df_corte = pd.DataFrame(q_corte.data or [])
+    except Exception:
+        df_corte = pd.DataFrame()
 
     UMBRAL_EXTRACCION_MIN = 72.0
     alertas = []
@@ -255,41 +249,64 @@ def render_seccion_aumax(supabase_client):
 
     st.divider()
 
-    col_corte, col_rec = st.columns(2)
-    with col_corte:
-        st.subheader("🕛 Corte Diario 00:00 hs (Últimos 2 días)")
-        if not df_corte.empty:
-            cols_c = ["fecha_corte", "receta_hab", "kg_dia_trigo", "kg_dia_3x0", "kg_dia_4x0", "kg_dia_afrechillo"]
-            cols_ok = [c for c in cols_c if c in df_corte.columns]
-            st.dataframe(df_corte[cols_ok].head(2), width="stretch", hide_index=True, height=110)
-        else:
-            st.info("Sin cortes registrados.")
-
-    with col_rec:
-        st.subheader("📊 Producción Neta por Receta (Últimas 2)")
-        if not df_rec_all.empty:
-            df_rec_limpio = df_rec_all[df_rec_all["receta_anterior"].astype(str) != "0"].copy()
-            res_rec = (
-                df_rec_limpio.groupby("receta_anterior", as_index=False)[
-                    ["diff_blz_ing_trg", "diff_blz_4x0", "diff_blz_3x0", "diff_blz_afrch"]
-                ]
-                .sum()
-                .rename(
-                    columns={
-                        "receta_anterior": "Receta",
-                        "diff_blz_ing_trg": "Trigo (kg)",
-                        "diff_blz_4x0": "4/0 (kg)",
-                        "diff_blz_3x0": "3/0 (kg)",
-                        "diff_blz_afrch": "Afrch (kg)",
-                    }
-                )
+    st.subheader("🕛 Corte Diario 00:00 hs")
+    if not df_corte.empty:
+        df_corte_disp = df_corte.copy()
+        df_corte_disp["fecha_corte"] = df_corte_disp["fecha_corte"].astype(str)
+        if "kg_dia_semolin" not in df_corte_disp.columns:
+            col_sem_alt = next(
+                (c for c in ["kg_dia_balanza5", "kg_dia_semolin_b5", "kg_semolin"] if c in df_corte_disp.columns),
+                None,
             )
-            res_rec["Ext. (%)"] = (
-                (res_rec["4/0 (kg)"] + res_rec["3/0 (kg)"]) / res_rec["Trigo (kg)"].replace(0, pd.NA) * 100
-            ).round(2)
-            st.dataframe(res_rec.head(2), width="stretch", hide_index=True, height=110)
+            df_corte_disp["kg_dia_semolin"] = (
+                pd.to_numeric(df_corte_disp[col_sem_alt], errors="coerce").fillna(0) if col_sem_alt else 0
+            )
+
+        fechas_guardadas = sorted(df_corte_disp["fecha_corte"].dropna().unique().tolist(), reverse=True)
+        opciones_fecha = ["Todas las fechas guardadas"] + fechas_guardadas
+
+        fecha_sel_corte = st.selectbox(
+            "Seleccionar fecha de corte (00:00 hs)",
+            options=opciones_fecha,
+            key="desplegable_corte_00hs",
+        )
+
+        if fecha_sel_corte != "Todas las fechas guardadas":
+            df_corte_filtrado = df_corte_disp[df_corte_disp["fecha_corte"] == fecha_sel_corte].copy()
         else:
-            st.info("Sin cambios de receta registrados.")
+            df_corte_filtrado = df_corte_disp.copy()
+
+        cols_c = [
+            "fecha_corte",
+            "receta_hab",
+            "kg_dia_trigo",
+            "kg_dia_3x0",
+            "kg_dia_4x0",
+            "kg_dia_semolin",
+            "kg_dia_afrechillo",
+        ]
+        cols_ok = [c for c in cols_c if c in df_corte_filtrado.columns]
+
+        for col_kg in ["kg_dia_trigo", "kg_dia_3x0", "kg_dia_4x0", "kg_dia_semolin", "kg_dia_afrechillo"]:
+            if col_kg in df_corte_filtrado.columns:
+                df_corte_filtrado[col_kg] = pd.to_numeric(df_corte_filtrado[col_kg], errors="coerce").fillna(0).round(0).astype(int)
+
+        st.dataframe(
+            df_corte_filtrado[cols_ok],
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "fecha_corte": "Fecha Corte",
+                "receta_hab": "Receta Habilitada",
+                "kg_dia_trigo": st.column_config.NumberColumn("Trigo (kg)", format="%d"),
+                "kg_dia_3x0": st.column_config.NumberColumn("3x0 (kg)", format="%d"),
+                "kg_dia_4x0": st.column_config.NumberColumn("4x0 (kg)", format="%d"),
+                "kg_dia_semolin": st.column_config.NumberColumn("Semolín B5 (kg)", format="%d"),
+                "kg_dia_afrechillo": st.column_config.NumberColumn("Afrechillo (kg)", format="%d"),
+            },
+        )
+    else:
+        st.info("Sin cortes registrados.")
 
 
 def render_formulario_carga_manual(supabase_client):
