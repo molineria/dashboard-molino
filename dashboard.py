@@ -1,3 +1,5 @@
+import json
+import os
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -5,6 +7,13 @@ import plotly.graph_objects as go
 from datetime import datetime, timezone, timedelta
 from supabase import create_client
 from vista_gestion_semanal import render_gestion_semanal
+
+try:
+    from google import genai
+    from google.genai import types
+except Exception:
+    genai = None
+    types = None
 
 st.set_page_config(page_title="Dashboard Molino de Trigo", layout="wide", page_icon="🌾")
 
@@ -19,6 +28,204 @@ def init_supabase():
 
 
 supabase = init_supabase()
+
+
+def obtener_gemini_api_key():
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY")
+
+
+def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
+    """Analiza la foto del SCADA y devuelve actividad (Trasilado/Envasado), cadena, origen, destino y productos."""
+    vacio = {
+        "actividad": "Trasilado",
+        "cadena": "",
+        "origen_detectado": "",
+        "destino_detectado": "",
+        "producto_origen": "",
+        "producto_destino": "",
+    }
+    api_key = obtener_gemini_api_key()
+    if not api_key or genai is None or types is None:
+        return vacio
+
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        "Analizá esta captura de pantalla del SCADA de un molino harinero. "
+        "Determiná si la cadena corresponde a 'Trasilado' o 'Envasado' "
+        "(si el destino es 'Envasadora' o la cadena es hacia Envasadora, es 'Envasado'; "
+        "si mueve producto entre silos o hacia Silo de Envase/Pasta/Molino sin envasar, es 'Trasilado'). "
+        "Ignorá el estado de marcha/arranque y no calcules kilos. "
+        "Devolvé SOLO un JSON válido con las claves exactas: "
+        "actividad, cadena, origen_detectado, destino_detectado, producto_origen, producto_destino."
+    )
+
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0,
+        ),
+    )
+    data = json.loads(resp.text or "{}")
+    act = data.get("actividad")
+    if act not in ("Trasilado", "Envasado"):
+        act = "Trasilado"
+    return {
+        "actividad": act,
+        "cadena": str(data.get("cadena") or ""),
+        "origen_detectado": str(data.get("origen_detectado") or ""),
+        "destino_detectado": str(data.get("destino_detectado") or ""),
+        "producto_origen": str(data.get("producto_origen") or ""),
+        "producto_destino": str(data.get("producto_destino") or ""),
+    }
+
+
+def render_vista_solo_operario_foto(supabase_client):
+    """Vista exclusiva para operarios: solo permite subir o tomar foto para registrar Trasilado o Envasado."""
+    st.markdown("### 📸 Carga de Foto — Trasilado / Envasado")
+    st.caption("Acceso exclusivo para operarios: enviá la foto de la pantalla de cadenas.")
+
+    foto = st.file_uploader(
+        "Subir foto de pantalla (WhatsApp / Galería)",
+        type=["jpg", "jpeg", "png"],
+        key="foto_operario_solo",
+    )
+    if foto is None:
+        foto = st.camera_input("O tomar foto ahora", key="camara_operario_solo")
+
+    if foto is not None:
+        img_bytes = foto.getvalue()
+        st.image(img_bytes, caption="Foto seleccionada", width="stretch")
+
+        foto_sig = f"{len(img_bytes)}:{hash(img_bytes)}"
+        if st.session_state.get("foto_sig_actual") != foto_sig:
+            with st.spinner("Analizando actividad y cadena en la foto..."):
+                try:
+                    st.session_state["analisis_foto_actual"] = analizar_foto_scada_actividad(
+                        img_bytes, foto.type or "image/jpeg"
+                    )
+                except Exception as e:
+                    st.error(f"No se pudo leer la foto automáticamente: {e}")
+                    st.session_state["analisis_foto_actual"] = {
+                        "actividad": "Trasilado",
+                        "cadena": "",
+                        "origen_detectado": "",
+                        "destino_detectado": "",
+                        "producto_origen": "",
+                        "producto_destino": "",
+                    }
+                st.session_state["foto_sig_actual"] = foto_sig
+
+        datos = st.session_state.get("analisis_foto_actual") or {}
+
+        with st.form("form_confirmar_foto_operario"):
+            act_def = datos.get("actividad") if datos.get("actividad") in ("Trasilado", "Envasado") else "Trasilado"
+            actividad = st.selectbox(
+                "Actividad",
+                ["Trasilado", "Envasado"],
+                index=0 if act_def == "Trasilado" else 1,
+            )
+            cadena = st.text_input("Cadena", value=str(datos.get("cadena") or ""))
+
+            c1, c2 = st.columns(2)
+            with c1:
+                origen_det = st.text_input("Origen", value=str(datos.get("origen_detectado") or ""))
+                prod_orig = st.text_input("Producto Origen", value=str(datos.get("producto_origen") or ""))
+            with c2:
+                destino_det = st.text_input("Destino", value=str(datos.get("destino_detectado") or ""))
+                prod_dest = st.text_input("Producto Destino", value=str(datos.get("producto_destino") or ""))
+
+            if st.form_submit_button("✅ Registrar Actividad", type="primary"):
+                if not cadena.strip():
+                    st.warning("Completá o verificá el nombre de la cadena antes de guardar.")
+                else:
+                    payload = {
+                        "fecha_hora_evento": datetime.now(TZ_AR).isoformat(),
+                        "actividad": actividad,
+                        "cadena": cadena.strip(),
+                        "origen_detectado": origen_det.strip() or None,
+                        "destino_detectado": destino_det.strip() or None,
+                        "producto_origen": prod_orig.strip() or None,
+                        "producto_destino": prod_dest.strip() or None,
+                        "origen_registro": "app_foto",
+                    }
+                    try:
+                        supabase_client.table("eventos_transilado_envasado").insert(payload).execute()
+                        st.success(f"✅ Registrado: {actividad} — {cadena.strip()}")
+                        st.session_state.pop("analisis_foto_actual", None)
+                        st.session_state.pop("foto_sig_actual", None)
+                    except Exception as e:
+                        st.error(f"❌ Error al guardar en Supabase: {e}")
+
+
+def render_historial_trasilado_envasado(supabase_client):
+    """Muestra los eventos registrados de Trasilado y Envasado (sin estado ni kilos)."""
+    st.subheader("🔄 Registro de Trasilados y Envasados")
+    try:
+        res = (
+            supabase_client.table("eventos_transilado_envasado")
+            .select(
+                "fecha_hora_evento, actividad, cadena, origen_detectado, destino_detectado, "
+                "producto_origen, producto_destino, origen_registro"
+            )
+            .order("fecha_hora_evento", desc=True)
+            .limit(100)
+            .execute()
+        )
+        df_ev = pd.DataFrame(res.data or [])
+        if df_ev.empty:
+            st.info("Aún no hay registros de trasilado o envasado.")
+            return
+
+        filtro_act = st.selectbox("Filtrar actividad", ["Todas", "Trasilado", "Envasado"], key="filtro_act_te")
+        if filtro_act != "Todas":
+            df_ev = df_ev[df_ev["actividad"] == filtro_act].copy()
+
+        df_ev["fecha_hora_evento"] = (
+            pd.to_datetime(df_ev["fecha_hora_evento"], format="ISO8601", utc=True)
+            .dt.tz_convert(TZ_AR)
+            .dt.strftime("%d/%m/%Y %H:%M")
+        )
+        st.dataframe(
+            df_ev,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "fecha_hora_evento": "Fecha / Hora",
+                "actividad": "Actividad",
+                "cadena": "Cadena",
+                "origen_detectado": "Origen",
+                "destino_detectado": "Destino",
+                "producto_origen": "Prod. Origen",
+                "producto_destino": "Prod. Destino",
+                "origen_registro": "Vía",
+            },
+        )
+    except Exception as e:
+        st.error(f"Error al consultar trasilados/envasados: {e}")
+
+
+# Control de acceso: permite abrir directo en modo operario (?rol=operario) o elegir desde la barra lateral
+rol_url = str(st.query_params.get("rol", "")).lower()
+modo_acceso = st.sidebar.radio(
+    "Modo de Acceso",
+    ["Operario (Solo Foto)", "Dashboard Completo"],
+    index=0 if rol_url == "operario" else 1,
+    key="modo_acceso_app",
+)
+
+if modo_acceso == "Operario (Solo Foto)":
+    render_vista_solo_operario_foto(supabase)
+    st.stop()
 
 
 def cargar_datos():
@@ -307,6 +514,9 @@ def render_seccion_aumax(supabase_client):
         )
     else:
         st.info("Sin cortes registrados.")
+
+    st.divider()
+    render_historial_trasilado_envasado(supabase_client)
 
 
 def render_formulario_carga_manual(supabase_client):
