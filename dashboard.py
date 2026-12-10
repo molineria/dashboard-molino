@@ -43,7 +43,6 @@ ORIGENES_OPCIONES = [
 ]
 
 DESTINOS_OPCIONES = [
-    DESTINOS_OPCIONES = [
     "",
     "silo de envase 1 pan",
     "silo de envase 2 pan",
