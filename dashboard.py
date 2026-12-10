@@ -90,7 +90,7 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
 
 
 def render_vista_solo_operario_foto(supabase_client):
-SILOS_Y_DESTINOS_COMUNES = [
+    SILOS_Y_DESTINOS_COMUNES = [
     "",
     "Silo Envase",
     "Silo Pasta",
@@ -119,6 +119,7 @@ CADENAS_COMUNES = [
     "Envío a Silo Pasta",
     "Envío a Silo Molino",
 ]
+
 def _resolver_indice_opcion(valor_detectado: str, opciones: list[str]) -> int:
     limpio = (valor_detectado or "").strip().lower()
     if not limpio:
