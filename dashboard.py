@@ -42,9 +42,12 @@ ORIGENES_OPCIONES = [
 ]
 
 DESTINOS_OPCIONES = [
+    DESTINOS_OPCIONES = [
     "",
-    "silo de envase 1y2 pan",
-    "silo de envase 1 y 2 pasta",
+    "silo de envase 1 pan",
+    "silo de envase 2 pan",
+    "silo de envase 1 pasta",
+    "silo de envase 2 pasta",
     "envasadora",
     "premezcla",
 ]
