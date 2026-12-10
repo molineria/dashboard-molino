@@ -26,7 +26,8 @@ PRODUCTOS_OPCIONES = [
     "pan",
     "pasta",
     "semolin",
-    "4/0 Tapera",
+    "4/0",
+    "Tapera",
     "Entera",
 ]
 
