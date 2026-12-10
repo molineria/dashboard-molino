@@ -120,7 +120,6 @@ CADENAS_COMUNES = [
     "Envío a Silo Molino",
 ]
 
-
 def _resolver_indice_opcion(valor_detectado: str, opciones: list[str]) -> int:
     limpio = (valor_detectado or "").strip().lower()
     if not limpio:
