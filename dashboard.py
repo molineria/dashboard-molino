@@ -21,34 +21,32 @@ SUPABASE_URL = "https://wyvnwrvumqpztsjyhcgx.supabase.co"
 SUPABASE_KEY = "sb_publishable_sXggrAG_UTWzoN_XPWL_fg_AW80e0Tc"
 TZ_AR = timezone(timedelta(hours=-3))
 
-SILOS_Y_DESTINOS_COMUNES = [
-    "",
-    "Silo Envase",
-    "Silo Pasta",
-    "Silo Molino",
-    "Envasadora",
-    "Silo 1",
-    "Silo 2",
-    "Silo 3",
-    "Silo 4",
-]
-
-PRODUCTOS_COMUNES = [
+PRODUCTOS_OPCIONES = [
     "",
     "pan",
     "pasta",
     "semolin",
-    "4/0",
+    "4/0 Tapera",
+    "Entera",
 ]
 
-CADENAS_COMUNES = [
+ORIGENES_OPCIONES = [
     "",
-    "Traslado entre silos",
-    "Envío a envasadora",
-    "Envase harina pan",
-    "Envío a Silo Envase",
-    "Envío a Silo Pasta",
-    "Envío a Silo Molino",
+    "silo 1",
+    "silo 2",
+    "silo 3",
+    "silo 4",
+    "silo 5",
+    "silo 6",
+    "silo 7",
+]
+
+DESTINOS_OPCIONES = [
+    "",
+    "silo de envase 1y2 pan",
+    "silo de envase 1 y 2 pasta",
+    "envasadora",
+    "premezcla",
 ]
 
 
@@ -69,8 +67,21 @@ def obtener_gemini_api_key():
     return os.environ.get("GEMINI_API_KEY")
 
 
+def _normalizar_opcion(valor: str, opciones: list[str]) -> str:
+    limpio = (valor or "").strip().lower()
+    if not limpio:
+        return ""
+    for op in opciones:
+        if op and op.lower() == limpio:
+            return op
+    for op in opciones:
+        if op and (limpio in op.lower() or op.lower() in limpio):
+            return op
+    return ""
+
+
 def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
-    """Analiza la foto del SCADA y devuelve actividad (Trasilado/Envasado), cadena, origen, destino y productos."""
+    """Analiza la foto del SCADA y devuelve actividad, origen, destino y producto."""
     vacio = {
         "actividad": "Trasilado",
         "cadena": "",
@@ -86,9 +97,11 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
     client = genai.Client(api_key=api_key)
     prompt = (
         "Analizá esta captura de pantalla del SCADA de un molino harinero. "
-        "Determiná si la cadena corresponde a 'Trasilado' o 'Envasado' "
-        "(si el destino es 'Envasadora' o la cadena es hacia Envasadora, es 'Envasado'; "
-        "si mueve producto entre silos o hacia Silo de Envase/Pasta/Molino sin envasar, es 'Trasilado'). "
+        "Determiná si la cadena corresponde a 'Trasilado' o 'Envasado'. "
+        "Si es posible, mapeá los valores a estas listas exactas:\n"
+        "- productos: ['pan', 'pasta', 'semolin', '4/0 Tapera', 'Entera']\n"
+        "- origenes: ['silo 1', 'silo 2', 'silo 3', 'silo 4', 'silo 5', 'silo 6', 'silo 7']\n"
+        "- destinos: ['silo de envase 1y2 pan', 'silo de envase 1 y 2 pasta', 'envasadora', 'premezcla']\n"
         "Ignorá el estado de marcha/arranque y no calcules kilos. "
         "Devolvé SOLO un JSON válido con las claves exactas: "
         "actividad, cadena, origen_detectado, destino_detectado, producto_origen, producto_destino."
@@ -109,250 +122,316 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
     act = data.get("actividad")
     if act not in ("Trasilado", "Envasado"):
         act = "Trasilado"
+
+    prod_detectado = _normalizar_opcion(
+        str(data.get("producto_destino") or data.get("producto_origen") or ""),
+        PRODUCTOS_OPCIONES,
+    )
+    orig_detectado = _normalizar_opcion(
+        str(data.get("origen_detectado") or ""),
+        ORIGENES_OPCIONES,
+    )
+    dest_detectado = _normalizar_opcion(
+        str(data.get("destino_detectado") or ""),
+        DESTINOS_OPCIONES,
+    )
+
     return {
         "actividad": act,
         "cadena": str(data.get("cadena") or ""),
-        "origen_detectado": str(data.get("origen_detectado") or ""),
-        "destino_detectado": str(data.get("destino_detectado") or ""),
-        "producto_origen": str(data.get("producto_origen") or ""),
-        "producto_destino": str(data.get("producto_destino") or ""),
+        "origen_detectado": orig_detectado,
+        "destino_detectado": dest_detectado,
+        "producto_origen": prod_detectado,
+        "producto_destino": prod_detectado,
     }
 
 
-def _resolver_indice_opcion(valor_detectado: str, opciones: list[str]) -> int:
-    limpio = (valor_detectado or "").strip().lower()
-    if not limpio:
-        return 0
-    for idx, op in enumerate(opciones):
-        if op and op.lower() == limpio:
-            return idx
-    for idx, op in enumerate(opciones):
-        if op and (limpio in op.lower() or op.lower() in limpio):
-            return idx
-    return 0
+def _guardar_foto_en_memoria_y_storage(supabase_client, img_bytes: bytes, mime_type: str, evento_id=None) -> str | None:
+    """Guarda la foto en session_state para verla en el dashboard y, si existe bucket 'fotos-scada', intenta subirla."""
+    fotos_mem = st.session_state.setdefault("fotos_pendientes_mem", {})
+    clave_mem = str(evento_id) if evento_id is not None else datetime.now(TZ_AR).strftime("%Y%m%d%H%M%S%f")
+    fotos_mem[clave_mem] = img_bytes
+
+    try:
+        ext = "png" if "png" in (mime_type or "").lower() else "jpg"
+        path = f"scada/{datetime.now(TZ_AR).strftime('%Y-%m-%d')}/{clave_mem}.{ext}"
+        supabase_client.storage.from_("fotos-scada").upload(
+            path,
+            img_bytes,
+            file_options={"content-type": mime_type or "image/jpeg", "upsert": "true"},
+        )
+        return path
+    except Exception:
+        return None
 
 
 def render_vista_solo_operario_foto(supabase_client):
-    """Vista rápida e intuitiva para operarios: sube o toma foto, ajusta con selectores y guarda."""
-    st.markdown("### 📸 Carga Rápida — Trasilado / Envasado")
-    st.caption("Sacá o subí la foto de la pantalla del SCADA, verificá con los selectores y guardá.")
+    """Vista rápida para operarios: toma o sube foto, indica acción y registra fecha/hora como pendiente."""
+    st.markdown("### 📸 Carga de Foto — Trasilado / Envasado")
+    st.caption("Tomá o subí la foto, indicá la acción y guardá. El detalle se completa luego desde el dashboard.")
 
     col_sub, col_cam = st.columns(2)
     with col_sub:
         foto_archivo = st.file_uploader(
-            "Subir captura / galería",
+            "Subir foto de pantalla",
             type=["jpg", "jpeg", "png"],
             key="foto_operario_solo",
         )
     with col_cam:
-        foto_camara = st.camera_input("Sacar foto ahora", key="camara_operario_solo")
+        foto_camara = st.camera_input("O tomar foto ahora", key="camara_operario_solo")
 
     foto = foto_camara if foto_camara is not None else foto_archivo
 
     if foto is not None:
         img_bytes = foto.getvalue()
-        st.image(img_bytes, caption="Vista previa de la captura", width="stretch")
+        st.image(img_bytes, caption="Foto lista para registrar", width="stretch")
 
-        foto_sig = f"{len(img_bytes)}:{hash(img_bytes)}"
-        if st.session_state.get("foto_sig_actual") != foto_sig:
-            with st.spinner("Leyendo captura del SCADA..."):
-                try:
-                    st.session_state["analisis_foto_actual"] = analizar_foto_scada_actividad(
-                        img_bytes, foto.type or "image/jpeg"
-                    )
-                    st.session_state["error_lectura_foto"] = None
-                except Exception as e:
-                    st.session_state["error_lectura_foto"] = str(e)
-                    st.session_state["analisis_foto_actual"] = {
-                        "actividad": "Trasilado",
-                        "cadena": "",
-                        "origen_detectado": "",
-                        "destino_detectado": "",
-                        "producto_origen": "",
-                        "producto_destino": "",
-                    }
-                st.session_state["foto_sig_actual"] = foto_sig
+        with st.form("form_foto_rapida_operario"):
+            actividad = st.selectbox("Acción", ["Trasilado", "Envasado"], index=0)
+            enviar = st.form_submit_button("✅ Registrar Foto (Pendiente de Detalle)", type="primary")
 
-        if st.session_state.get("error_lectura_foto"):
-            st.warning(
-                "No se pudo completar la lectura automática de la imagen. "
-                "Podés elegir las opciones abajo y guardar igual con la foto."
-            )
-
-        datos = st.session_state.get("analisis_foto_actual") or {}
-
-        with st.form("form_confirmar_foto_operario"):
-            act_def = datos.get("actividad") if datos.get("actividad") in ("Trasilado", "Envasado") else "Trasilado"
-            actividad = st.selectbox(
-                "Actividad",
-                ["Trasilado", "Envasado"],
-                index=0 if act_def == "Trasilado" else 1,
-            )
-
-            cadena_det = str(datos.get("cadena") or "").strip()
-            idx_cad = _resolver_indice_opcion(cadena_det, CADENAS_COMUNES)
-            col_c1, col_c2 = st.columns(2)
-            with col_c1:
-                cadena_sel = st.selectbox("Cadena habitual", CADENAS_COMUNES, index=idx_cad)
-            with col_c2:
-                cadena_extra = st.text_input(
-                    "Otra cadena (si no está en la lista)",
-                    value="" if idx_cad > 0 else cadena_det,
-                )
-
-            origen_det = str(datos.get("origen_detectado") or "").strip()
-            destino_det = str(datos.get("destino_detectado") or "").strip()
-            prod_orig_det = str(datos.get("producto_origen") or "").strip()
-            prod_dest_det = str(datos.get("producto_destino") or "").strip()
-
-            c1, c2 = st.columns(2)
-            with c1:
-                idx_orig = _resolver_indice_opcion(origen_det, SILOS_Y_DESTINOS_COMUNES)
-                origen_sel = st.selectbox("Origen", SILOS_Y_DESTINOS_COMUNES, index=idx_orig)
-                origen_txt = st.text_input("Origen manual / detalle", value="" if idx_orig > 0 else origen_det)
-
-                idx_po = _resolver_indice_opcion(prod_orig_det, PRODUCTOS_COMUNES)
-                prod_orig_sel = st.selectbox("Producto Origen", PRODUCTOS_COMUNES, index=idx_po)
-                prod_orig_txt = st.text_input("Otro producto origen", value="" if idx_po > 0 else prod_orig_det)
-
-            with c2:
-                idx_dest = _resolver_indice_opcion(destino_det, SILOS_Y_DESTINOS_COMUNES)
-                destino_sel = st.selectbox("Destino", SILOS_Y_DESTINOS_COMUNES, index=idx_dest)
-                destino_txt = st.text_input("Destino manual / detalle", value="" if idx_dest > 0 else destino_det)
-
-                idx_pd = _resolver_indice_opcion(prod_dest_det, PRODUCTOS_COMUNES)
-                prod_dest_sel = st.selectbox("Producto Destino", PRODUCTOS_COMUNES, index=idx_pd)
-                prod_dest_txt = st.text_input("Otro producto destino", value="" if idx_pd > 0 else prod_dest_det)
-
-            if st.form_submit_button("✅ Registrar Actividad", type="primary"):
-                cadena_final = (cadena_extra or cadena_sel or f"{actividad} desde captura").strip()
-                origen_final = (origen_txt or origen_sel).strip() or None
-                destino_final = (destino_txt or destino_sel).strip() or None
-                prod_orig_final = (prod_orig_txt or prod_orig_sel).strip() or None
-                prod_dest_final = (prod_dest_txt or prod_dest_sel).strip() or None
-
+            if enviar:
+                ahora_ar = datetime.now(TZ_AR)
                 payload = {
-                    "fecha_hora_evento": datetime.now(TZ_AR).isoformat(),
+                    "fecha_hora_evento": ahora_ar.isoformat(),
                     "actividad": actividad,
-                    "cadena": cadena_final,
-                    "origen_detectado": origen_final,
-                    "destino_detectado": destino_final,
-                    "producto_origen": prod_orig_final,
-                    "producto_destino": prod_dest_final,
-                    "origen_registro": "app_foto",
+                    "cadena": f"Pendiente ({actividad})",
+                    "origen_detectado": None,
+                    "destino_detectado": None,
+                    "producto_origen": None,
+                    "producto_destino": None,
+                    "origen_registro": "app_foto_pendiente",
                 }
                 try:
-                    supabase_client.table("eventos_transilado_envasado").insert(payload).execute()
-                    st.session_state["ultimo_registro_operario"] = {
-                        "hora": datetime.now(TZ_AR).strftime("%H:%M"),
+                    res_ins = supabase_client.table("eventos_transilado_envasado").insert(payload).execute()
+                    ev_id = None
+                    if res_ins.data and isinstance(res_ins.data, list) and "id" in res_ins.data[0]:
+                        ev_id = res_ins.data[0]["id"]
+                    _guardar_foto_en_memoria_y_storage(
+                        supabase_client,
+                        img_bytes,
+                        foto.type or "image/jpeg",
+                        evento_id=ev_id,
+                    )
+                    st.session_state["ultimo_envio_operario"] = {
+                        "hora": ahora_ar.strftime("%d/%m/%Y %H:%M"),
                         "actividad": actividad,
-                        "cadena": cadena_final,
-                        "origen": origen_final or "-",
-                        "destino": destino_final or "-",
-                        "producto": prod_dest_final or prod_orig_final or "-",
                     }
-                    st.success(f"✅ Registrado: {actividad} — {cadena_final}")
-                    st.session_state.pop("analisis_foto_actual", None)
-                    st.session_state.pop("foto_sig_actual", None)
-                    st.session_state.pop("error_lectura_foto", None)
+                    st.success(f"✅ Foto registrada como **{actividad}** pendiente ({ahora_ar.strftime('%H:%M')} hs).")
                 except Exception as e:
                     st.error(f"❌ Error al guardar en Supabase: {e}")
 
-    ultimo = st.session_state.get("ultimo_registro_operario")
+    ultimo = st.session_state.get("ultimo_envio_operario")
     if ultimo:
-        st.divider()
-        st.caption("Último movimiento guardado en este dispositivo")
-        st.info(
-            f"**{ultimo['hora']} hs** · **{ultimo['actividad']}** · Cadena: **{ultimo['cadena']}** · "
-            f"Origen: {ultimo['origen']} → Destino: {ultimo['destino']} · Producto: {ultimo['producto']}"
-        )
+        st.info(f"Último envío: **{ultimo['actividad']}** — {ultimo['hora']} hs (estado: pendiente de detalle)")
+
+
+def _es_evento_pendiente(row: pd.Series) -> bool:
+    via = str(row.get("origen_registro") or "").strip().lower()
+    if "pendiente" in via:
+        return True
+    sin_orig = pd.isna(row.get("origen_detectado")) or str(row.get("origen_detectado") or "").strip() == ""
+    sin_dest = pd.isna(row.get("destino_detectado")) or str(row.get("destino_detectado") or "").strip() == ""
+    sin_prod = pd.isna(row.get("producto_destino")) or str(row.get("producto_destino") or "").strip() == ""
+    return sin_orig and sin_dest and sin_prod
 
 
 def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str | None = None):
-    """Muestra los eventos de Trasilado y Envasado filtrados por día (por defecto, último día finalizado)."""
-    st.subheader("🔄 Registro de Trasilados y Envasados")
+    """Gestiona actividades pendientes (con producto, origen y destino) y muestra el historial por día."""
+    st.subheader("🔄 Trasilados y Envasados — Actividades Pendientes e Historial")
+
     try:
         res = (
             supabase_client.table("eventos_transilado_envasado")
-            .select(
-                "fecha_hora_evento, actividad, cadena, origen_detectado, destino_detectado, "
-                "producto_origen, producto_destino, origen_registro"
-            )
+            .select("*")
             .order("fecha_hora_evento", desc=True)
             .limit(300)
             .execute()
         )
         df_ev = pd.DataFrame(res.data or [])
-        if df_ev.empty:
-            st.info("Aún no hay registros de trasilado o envasado.")
-            return
-
-        dt_ar = pd.to_datetime(df_ev["fecha_hora_evento"], format="ISO8601", utc=True).dt.tz_convert(TZ_AR)
-        df_ev["fecha_dia"] = dt_ar.dt.strftime("%Y-%m-%d")
-        df_ev["fecha_hora_evento"] = dt_ar.dt.strftime("%d/%m/%Y %H:%M")
-
-        fechas_ev = sorted(df_ev["fecha_dia"].dropna().unique().tolist(), reverse=True)
-        hoy_ar_str = datetime.now(TZ_AR).strftime("%Y-%m-%d")
-
-        if fecha_defecto_iso and fecha_defecto_iso in fechas_ev:
-            fecha_ini_str = fecha_defecto_iso
-        else:
-            cerradas_ev = [f for f in fechas_ev if f < hoy_ar_str]
-            fecha_ini_str = cerradas_ev[0] if cerradas_ev else fechas_ev[0]
-
-        fecha_ini_date = datetime.strptime(fecha_ini_str, "%Y-%m-%d").date()
-
-        col_f1, col_f2 = st.columns([1.2, 1])
-        with col_f1:
-            fecha_sel_ev = st.date_input(
-                "Consultar fecha (Trasilados y Envasados)",
-                value=fecha_ini_date,
-                key="calendario_trasilados_envasados",
-            )
-        with col_f2:
-            filtro_act = st.selectbox(
-                "Filtrar actividad",
-                ["Todas", "Trasilado", "Envasado"],
-                key="filtro_act_te",
-            )
-
-        fecha_sel_ev_str = fecha_sel_ev.isoformat()
-        df_filtrado = df_ev[df_ev["fecha_dia"] == fecha_sel_ev_str].copy()
-
-        if filtro_act != "Todas":
-            df_filtrado = df_filtrado[df_filtrado["actividad"] == filtro_act].copy()
-
-        if df_filtrado.empty:
-            st.info(f"No hay registros de trasilado o envasado para el {fecha_sel_ev.strftime('%d/%m/%Y')}.")
-            return
-
-        cols_mostrar = [
-            "fecha_hora_evento",
-            "actividad",
-            "cadena",
-            "origen_detectado",
-            "destino_detectado",
-            "producto_origen",
-            "producto_destino",
-            "origen_registro",
-        ]
-        st.dataframe(
-            df_filtrado[cols_mostrar],
-            width="stretch",
-            hide_index=True,
-            column_config={
-                "fecha_hora_evento": "Fecha / Hora",
-                "actividad": "Actividad",
-                "cadena": "Cadena",
-                "origen_detectado": "Origen",
-                "destino_detectado": "Destino",
-                "producto_origen": "Prod. Origen",
-                "producto_destino": "Prod. Destino",
-                "origen_registro": "Vía",
-            },
-        )
     except Exception as e:
         st.error(f"Error al consultar trasilados/envasados: {e}")
+        return
+
+    if df_ev.empty:
+        st.info("Aún no hay registros de trasilado o envasado.")
+        return
+
+    dt_ar = pd.to_datetime(df_ev["fecha_hora_evento"], format="ISO8601", utc=True).dt.tz_convert(TZ_AR)
+    df_ev["fecha_dia"] = dt_ar.dt.strftime("%Y-%m-%d")
+    df_ev["fecha_hora_fmt"] = dt_ar.dt.strftime("%d/%m/%Y %H:%M")
+
+    df_pend = df_ev[df_ev.apply(_es_evento_pendiente, axis=1)].copy()
+
+    st.markdown("#### 📌 Actividades Pendientes de Completar")
+    if df_pend.empty:
+        st.success("No hay actividades pendientes por completar.")
+    else:
+        st.caption(f"Hay **{len(df_pend)}** actividad(es) pendiente(s). Completá Producto, Origen y Destino para cerrarlas.")
+        fotos_mem = st.session_state.get("fotos_pendientes_mem", {})
+
+        for idx, fila in df_pend.iterrows():
+            ev_id = fila.get("id")
+            etiqueta_id = ev_id if ev_id is not None else idx
+            act_actual = fila.get("actividad") if fila.get("actividad") in ("Trasilado", "Envasado") else "Trasilado"
+            titulo_exp = f"⏳ {act_actual} · {fila['fecha_hora_fmt']} hs (ID: {etiqueta_id})"
+
+            with st.expander(titulo_exp, expanded=(idx == df_pend.index[0])):
+                col_img, col_form = st.columns([1, 1.8])
+                img_bytes_guardada = fotos_mem.get(str(ev_id))
+
+                with col_img:
+                    if img_bytes_guardada:
+                        st.image(img_bytes_guardada, caption="Foto del evento", width="stretch")
+                    else:
+                        foto_revisar = st.file_uploader(
+                            "Adjuntar / ver foto para extraer datos",
+                            type=["jpg", "jpeg", "png"],
+                            key=f"foto_pend_{etiqueta_id}",
+                        )
+                        if foto_revisar is not None:
+                            img_bytes_guardada = foto_revisar.getvalue()
+                            fotos_mem[str(ev_id)] = img_bytes_guardada
+                            st.image(img_bytes_guardada, caption="Foto cargada", width="stretch")
+
+                    if img_bytes_guardada and st.button("✨ Extraer con foto (IA)", key=f"btn_ia_{etiqueta_id}"):
+                        with st.spinner("Leyendo captura..."):
+                            try:
+                                leido = analizar_foto_scada_actividad(img_bytes_guardada, "image/jpeg")
+                                st.session_state[f"sug_pend_{etiqueta_id}"] = leido
+                                st.rerun()
+                            except Exception as e:
+                                st.warning(f"No se pudo leer automáticamente: {e}")
+
+                sug = st.session_state.get(f"sug_pend_{etiqueta_id}") or {}
+                prod_ini = _normalizar_opcion(
+                    str(sug.get("producto_destino") or fila.get("producto_destino") or ""),
+                    PRODUCTOS_OPCIONES,
+                )
+                orig_ini = _normalizar_opcion(
+                    str(sug.get("origen_detectado") or fila.get("origen_detectado") or ""),
+                    ORIGENES_OPCIONES,
+                )
+                dest_ini = _normalizar_opcion(
+                    str(sug.get("destino_detectado") or fila.get("destino_detectado") or ""),
+                    DESTINOS_OPCIONES,
+                )
+                act_ini = sug.get("actividad") if sug.get("actividad") in ("Trasilado", "Envasado") else act_actual
+
+                with col_form:
+                    with st.form(f"form_resolver_pend_{etiqueta_id}"):
+                        actividad_sel = st.selectbox(
+                            "Acción",
+                            ["Trasilado", "Envasado"],
+                            index=0 if act_ini == "Trasilado" else 1,
+                            key=f"act_pend_{etiqueta_id}",
+                        )
+                        producto_sel = st.selectbox(
+                            "Producto",
+                            PRODUCTOS_OPCIONES,
+                            index=PRODUCTOS_OPCIONES.index(prod_ini) if prod_ini in PRODUCTOS_OPCIONES else 0,
+                            key=f"prod_pend_{etiqueta_id}",
+                        )
+                        origen_sel = st.selectbox(
+                            "Origen",
+                            ORIGENES_OPCIONES,
+                            index=ORIGENES_OPCIONES.index(orig_ini) if orig_ini in ORIGENES_OPCIONES else 0,
+                            key=f"orig_pend_{etiqueta_id}",
+                        )
+                        destino_sel = st.selectbox(
+                            "Destino",
+                            DESTINOS_OPCIONES,
+                            index=DESTINOS_OPCIONES.index(dest_ini) if dest_ini in DESTINOS_OPCIONES else 0,
+                            key=f"dest_pend_{etiqueta_id}",
+                        )
+
+                        if st.form_submit_button("💾 Guardar Detalle y Marcar Resuelto", type="primary"):
+                            cadena_resumen = (
+                                f"{actividad_sel}: {origen_sel or '?'} → {destino_sel or '?'} ({producto_sel or '?'})"
+                            )
+                            update_payload = {
+                                "actividad": actividad_sel,
+                                "cadena": cadena_resumen,
+                                "origen_detectado": origen_sel or None,
+                                "destino_detectado": destino_sel or None,
+                                "producto_origen": producto_sel or None,
+                                "producto_destino": producto_sel or None,
+                                "origen_registro": "dashboard_resuelto",
+                            }
+                            try:
+                                query = supabase_client.table("eventos_transilado_envasado").update(update_payload)
+                                if ev_id is not None:
+                                    query = query.eq("id", ev_id).execute()
+                                else:
+                                    query = query.eq("fecha_hora_evento", fila["fecha_hora_evento"]).execute()
+                                st.session_state.pop(f"sug_pend_{etiqueta_id}", None)
+                                st.success("✅ Actividad actualizada.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"❌ Error al actualizar actividad: {e}")
+
+    st.divider()
+    st.markdown("#### 📋 Historial Diario Registrado")
+
+    fechas_ev = sorted(df_ev["fecha_dia"].dropna().unique().tolist(), reverse=True)
+    hoy_ar_str = datetime.now(TZ_AR).strftime("%Y-%m-%d")
+
+    if fecha_defecto_iso and fecha_defecto_iso in fechas_ev:
+        fecha_ini_str = fecha_defecto_iso
+    else:
+        cerradas_ev = [f for f in fechas_ev if f < hoy_ar_str]
+        fecha_ini_str = cerradas_ev[0] if cerradas_ev else fechas_ev[0]
+
+    fecha_ini_date = datetime.strptime(fecha_ini_str, "%Y-%m-%d").date()
+
+    col_f1, col_f2 = st.columns([1.2, 1])
+    with col_f1:
+        fecha_sel_ev = st.date_input(
+            "Consultar fecha (Historial Trasilados y Envasados)",
+            value=fecha_ini_date,
+            key="calendario_trasilados_envasados",
+        )
+    with col_f2:
+        filtro_act = st.selectbox(
+            "Filtrar actividad",
+            ["Todas", "Trasilado", "Envasado"],
+            key="filtro_act_te",
+        )
+
+    df_filtrado = df_ev[df_ev["fecha_dia"] == fecha_sel_ev.isoformat()].copy()
+    if filtro_act != "Todas":
+        df_filtrado = df_filtrado[df_filtrado["actividad"] == filtro_act].copy()
+
+    if df_filtrado.empty:
+        st.info(f"No hay registros de trasilado o envasado para el {fecha_sel_ev.strftime('%d/%m/%Y')}.")
+        return
+
+    df_mostrar = df_filtrado.assign(fecha_hora_evento=df_filtrado["fecha_hora_fmt"])
+    cols_mostrar = [
+        c
+        for c in [
+            "fecha_hora_evento",
+            "actividad",
+            "producto_destino",
+            "origen_detectado",
+            "destino_detectado",
+            "origen_registro",
+        ]
+        if c in df_mostrar.columns
+    ]
+    st.dataframe(
+        df_mostrar[cols_mostrar],
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "fecha_hora_evento": "Fecha / Hora",
+            "actividad": "Acción",
+            "producto_destino": "Producto",
+            "origen_detectado": "Origen",
+            "destino_detectado": "Destino",
+            "origen_registro": "Estado / Vía",
+        },
+    )
 
 
 # Control de acceso: permite abrir directo en modo operario (?rol=operario) o elegir desde la barra lateral
