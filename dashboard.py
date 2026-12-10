@@ -90,7 +90,7 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
 
 
 def render_vista_solo_operario_foto(supabase_client):
-    SILOS_Y_DESTINOS_COMUNES = [
+   SILOS_Y_DESTINOS_COMUNES = [
     "",
     "Silo Envase",
     "Silo Pasta",
@@ -268,7 +268,6 @@ def render_vista_solo_operario_foto(supabase_client):
             f"**{ultimo['hora']} hs** · **{ultimo['actividad']}** · Cadena: **{ultimo['cadena']}** · "
             f"Origen: {ultimo['origen']} → Destino: {ultimo['destino']} · Producto: {ultimo['producto']}"
         )
-
 
 def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str | None = None):
     """Muestra los eventos de Trasilado y Envasado filtrados por día (por defecto, último día finalizado)."""
