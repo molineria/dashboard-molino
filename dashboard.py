@@ -167,8 +167,8 @@ def render_vista_solo_operario_foto(supabase_client):
                         st.error(f"❌ Error al guardar en Supabase: {e}")
 
 
-def render_historial_trasilado_envasado(supabase_client):
-    """Muestra los eventos registrados de Trasilado y Envasado (sin estado ni kilos)."""
+def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str | None = None):
+    """Muestra los eventos de Trasilado y Envasado filtrados por día (por defecto, último día finalizado)."""
     st.subheader("🔄 Registro de Trasilados y Envasados")
     try:
         res = (
@@ -178,7 +178,7 @@ def render_historial_trasilado_envasado(supabase_client):
                 "producto_origen, producto_destino, origen_registro"
             )
             .order("fecha_hora_evento", desc=True)
-            .limit(100)
+            .limit(300)
             .execute()
         )
         df_ev = pd.DataFrame(res.data or [])
@@ -186,17 +186,57 @@ def render_historial_trasilado_envasado(supabase_client):
             st.info("Aún no hay registros de trasilado o envasado.")
             return
 
-        filtro_act = st.selectbox("Filtrar actividad", ["Todas", "Trasilado", "Envasado"], key="filtro_act_te")
-        if filtro_act != "Todas":
-            df_ev = df_ev[df_ev["actividad"] == filtro_act].copy()
+        dt_ar = pd.to_datetime(df_ev["fecha_hora_evento"], format="ISO8601", utc=True).dt.tz_convert(TZ_AR)
+        df_ev["fecha_dia"] = dt_ar.dt.strftime("%Y-%m-%d")
+        df_ev["fecha_hora_evento"] = dt_ar.dt.strftime("%d/%m/%Y %H:%M")
 
-        df_ev["fecha_hora_evento"] = (
-            pd.to_datetime(df_ev["fecha_hora_evento"], format="ISO8601", utc=True)
-            .dt.tz_convert(TZ_AR)
-            .dt.strftime("%d/%m/%Y %H:%M")
-        )
+        fechas_ev = sorted(df_ev["fecha_dia"].dropna().unique().tolist(), reverse=True)
+        hoy_ar_str = datetime.now(TZ_AR).strftime("%Y-%m-%d")
+
+        if fecha_defecto_iso and fecha_defecto_iso in fechas_ev:
+            fecha_ini_str = fecha_defecto_iso
+        else:
+            cerradas_ev = [f for f in fechas_ev if f < hoy_ar_str]
+            fecha_ini_str = cerradas_ev[0] if cerradas_ev else fechas_ev[0]
+
+        fecha_ini_date = datetime.strptime(fecha_ini_str, "%Y-%m-%d").date()
+
+        col_f1, col_f2 = st.columns([1.2, 1])
+        with col_f1:
+            fecha_sel_ev = st.date_input(
+                "Consultar fecha (Trasilados y Envasados)",
+                value=fecha_ini_date,
+                key="calendario_trasilados_envasados",
+            )
+        with col_f2:
+            filtro_act = st.selectbox(
+                "Filtrar actividad",
+                ["Todas", "Trasilado", "Envasado"],
+                key="filtro_act_te",
+            )
+
+        fecha_sel_ev_str = fecha_sel_ev.isoformat()
+        df_filtrado = df_ev[df_ev["fecha_dia"] == fecha_sel_ev_str].copy()
+
+        if filtro_act != "Todas":
+            df_filtrado = df_filtrado[df_filtrado["actividad"] == filtro_act].copy()
+
+        if df_filtrado.empty:
+            st.info(f"No hay registros de trasilado o envasado para el {fecha_sel_ev.strftime('%d/%m/%Y')}.")
+            return
+
+        cols_mostrar = [
+            "fecha_hora_evento",
+            "actividad",
+            "cadena",
+            "origen_detectado",
+            "destino_detectado",
+            "producto_origen",
+            "producto_destino",
+            "origen_registro",
+        ]
         st.dataframe(
-            df_ev,
+            df_filtrado[cols_mostrar],
             width="stretch",
             hide_index=True,
             column_config={
@@ -457,6 +497,9 @@ def render_seccion_aumax(supabase_client):
     st.divider()
 
     st.subheader("🕛 Corte Diario 00:00 hs")
+    ultima_fecha_finalizada = None
+    hoy_ar_str = datetime.now(TZ_AR).strftime("%Y-%m-%d")
+
     if not df_corte.empty:
         df_corte_disp = df_corte.copy()
         df_corte_disp["fecha_corte"] = df_corte_disp["fecha_corte"].astype(str)
@@ -470,18 +513,18 @@ def render_seccion_aumax(supabase_client):
             )
 
         fechas_guardadas = sorted(df_corte_disp["fecha_corte"].dropna().unique().tolist(), reverse=True)
-        opciones_fecha = ["Todas las fechas guardadas"] + fechas_guardadas
+        fechas_finalizadas = [f for f in fechas_guardadas if f < hoy_ar_str]
+        ultima_fecha_finalizada = fechas_finalizadas[0] if fechas_finalizadas else fechas_guardadas[0]
 
-        fecha_sel_corte = st.selectbox(
+        fecha_defecto_corte = datetime.strptime(ultima_fecha_finalizada, "%Y-%m-%d").date()
+        fecha_sel_corte_dt = st.date_input(
             "Seleccionar fecha de corte (00:00 hs)",
-            options=opciones_fecha,
-            key="desplegable_corte_00hs",
+            value=fecha_defecto_corte,
+            key="calendario_corte_00hs",
         )
+        fecha_sel_corte = fecha_sel_corte_dt.isoformat()
 
-        if fecha_sel_corte != "Todas las fechas guardadas":
-            df_corte_filtrado = df_corte_disp[df_corte_disp["fecha_corte"] == fecha_sel_corte].copy()
-        else:
-            df_corte_filtrado = df_corte_disp.copy()
+        df_corte_filtrado = df_corte_disp[df_corte_disp["fecha_corte"] == fecha_sel_corte].copy()
 
         cols_c = [
             "fecha_corte",
@@ -494,29 +537,34 @@ def render_seccion_aumax(supabase_client):
         ]
         cols_ok = [c for c in cols_c if c in df_corte_filtrado.columns]
 
-        for col_kg in ["kg_dia_trigo", "kg_dia_3x0", "kg_dia_4x0", "kg_dia_semolin", "kg_dia_afrechillo"]:
-            if col_kg in df_corte_filtrado.columns:
-                df_corte_filtrado[col_kg] = pd.to_numeric(df_corte_filtrado[col_kg], errors="coerce").fillna(0).round(0).astype(int)
+        if not df_corte_filtrado.empty:
+            for col_kg in ["kg_dia_trigo", "kg_dia_3x0", "kg_dia_4x0", "kg_dia_semolin", "kg_dia_afrechillo"]:
+                if col_kg in df_corte_filtrado.columns:
+                    df_corte_filtrado[col_kg] = (
+                        pd.to_numeric(df_corte_filtrado[col_kg], errors="coerce").fillna(0).round(0).astype(int)
+                    )
 
-        st.dataframe(
-            df_corte_filtrado[cols_ok],
-            width="stretch",
-            hide_index=True,
-            column_config={
-                "fecha_corte": "Fecha Corte",
-                "receta_hab": "Receta Habilitada",
-                "kg_dia_trigo": st.column_config.NumberColumn("Trigo (kg)", format="%d"),
-                "kg_dia_3x0": st.column_config.NumberColumn("3x0 (kg)", format="%d"),
-                "kg_dia_4x0": st.column_config.NumberColumn("4x0 (kg)", format="%d"),
-                "kg_dia_semolin": st.column_config.NumberColumn("Semolín B5 (kg)", format="%d"),
-                "kg_dia_afrechillo": st.column_config.NumberColumn("Afrechillo (kg)", format="%d"),
-            },
-        )
+            st.dataframe(
+                df_corte_filtrado[cols_ok],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "fecha_corte": "Fecha Corte",
+                    "receta_hab": "Receta Habilitada",
+                    "kg_dia_trigo": st.column_config.NumberColumn("Trigo (kg)", format="%d"),
+                    "kg_dia_3x0": st.column_config.NumberColumn("3x0 (kg)", format="%d"),
+                    "kg_dia_4x0": st.column_config.NumberColumn("4x0 (kg)", format="%d"),
+                    "kg_dia_semolin": st.column_config.NumberColumn("Semolín B5 (kg)", format="%d"),
+                    "kg_dia_afrechillo": st.column_config.NumberColumn("Afrechillo (kg)", format="%d"),
+                },
+            )
+        else:
+            st.info(f"Sin corte registrado para el {fecha_sel_corte_dt.strftime('%d/%m/%Y')}.")
     else:
         st.info("Sin cortes registrados.")
 
     st.divider()
-    render_historial_trasilado_envasado(supabase_client)
+    render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso=ultima_fecha_finalizada)
 
 
 def render_formulario_carga_manual(supabase_client):
