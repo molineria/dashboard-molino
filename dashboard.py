@@ -21,6 +21,36 @@ SUPABASE_URL = "https://wyvnwrvumqpztsjyhcgx.supabase.co"
 SUPABASE_KEY = "sb_publishable_sXggrAG_UTWzoN_XPWL_fg_AW80e0Tc"
 TZ_AR = timezone(timedelta(hours=-3))
 
+SILOS_Y_DESTINOS_COMUNES = [
+    "",
+    "Silo Envase",
+    "Silo Pasta",
+    "Silo Molino",
+    "Envasadora",
+    "Silo 1",
+    "Silo 2",
+    "Silo 3",
+    "Silo 4",
+]
+
+PRODUCTOS_COMUNES = [
+    "",
+    "pan",
+    "pasta",
+    "semolin",
+    "4/0",
+]
+
+CADENAS_COMUNES = [
+    "",
+    "Traslado entre silos",
+    "Envío a envasadora",
+    "Envase harina pan",
+    "Envío a Silo Envase",
+    "Envío a Silo Pasta",
+    "Envío a Silo Molino",
+]
+
 
 @st.cache_resource(ttl=600)
 def init_supabase():
@@ -88,37 +118,6 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
         "producto_destino": str(data.get("producto_destino") or ""),
     }
 
-
-def render_vista_solo_operario_foto(supabase_client):
-    SILOS_Y_DESTINOS_COMUNES = [
-    "",
-    "Silo Envase",
-    "Silo Pasta",
-    "Silo Molino",
-    "Envasadora",
-    "Silo 1",
-    "Silo 2",
-    "Silo 3",
-    "Silo 4",
-]
-
-PRODUCTOS_COMUNES = [
-    "",
-    "pan",
-    "pasta",
-    "semolin",
-    "4/0",
-]
-
-CADENAS_COMUNES = [
-    "",
-    "Traslado entre silos",
-    "Envío a envasadora",
-    "Envase harina pan",
-    "Envío a Silo Envase",
-    "Envío a Silo Pasta",
-    "Envío a Silo Molino",
-]
 
 def _resolver_indice_opcion(valor_detectado: str, opciones: list[str]) -> int:
     limpio = (valor_detectado or "").strip().lower()
@@ -267,6 +266,7 @@ def render_vista_solo_operario_foto(supabase_client):
             f"**{ultimo['hora']} hs** · **{ultimo['actividad']}** · Cadena: **{ultimo['cadena']}** · "
             f"Origen: {ultimo['origen']} → Destino: {ultimo['destino']} · Producto: {ultimo['producto']}"
         )
+
 
 def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str | None = None):
     """Muestra los eventos de Trasilado y Envasado filtrados por día (por defecto, último día finalizado)."""
