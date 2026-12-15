@@ -20,6 +20,7 @@ st.set_page_config(page_title="Dashboard Molino de Trigo", layout="wide", page_i
 SUPABASE_URL = "https://wyvnwrvumqpztsjyhcgx.supabase.co"
 SUPABASE_KEY = "sb_publishable_sXggrAG_UTWzoN_XPWL_fg_AW80e0Tc"
 TZ_AR = timezone(timedelta(hours=-3))
+DIAS_RETENCION_FOTOS = 15
 
 PRODUCTOS_OPCIONES = [
     "",
@@ -179,6 +180,40 @@ def _obtener_imagen_evento(supabase_client, fila: pd.Series):
         return img_bytes
     except Exception:
         return supabase_client.storage.from_("fotos-scada").get_public_url(foto_path)
+
+
+def limpiar_fotos_antiguas(supabase_client, dias: int = DIAS_RETENCION_FOTOS):
+    """Elimina de 'fotos-scada' las fotos con más de 'dias' de antigüedad y limpia foto_path."""
+    if st.session_state.get("limpieza_fotos_ejecutada"):
+        return
+    st.session_state["limpieza_fotos_ejecutada"] = True
+
+    limite_iso = (datetime.now(TZ_AR) - timedelta(days=dias)).isoformat()
+    try:
+        res = (
+            supabase_client.table("eventos_transilado_envasado")
+            .select("id, foto_path, fecha_hora_evento")
+            .not_.is_("foto_path", "null")
+            .lt("fecha_hora_evento", limite_iso)
+            .limit(100)
+            .execute()
+        )
+        for fila in res.data or []:
+            ruta = str(fila.get("foto_path") or "").strip()
+            ev_id = fila.get("id")
+            if not ruta:
+                continue
+            try:
+                supabase_client.storage.from_("fotos-scada").remove([ruta])
+            except Exception:
+                continue
+            if ev_id is not None:
+                supabase_client.table("eventos_transilado_envasado").update(
+                    {"foto_path": None}
+                ).eq("id", ev_id).execute()
+                st.session_state.get("fotos_pendientes_mem", {}).pop(str(ev_id), None)
+    except Exception:
+        pass
 
 
 def render_vista_solo_operario_foto(supabase_client):
@@ -478,19 +513,84 @@ def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str 
         },
     )
 
-    con_foto = [
-        (_, r) for _, r in df_filtrado.iterrows() if str(r.get("foto_path") or "").strip()
-    ]
-    if con_foto:
-        st.markdown("##### 🖼️ Fotos del día seleccionado")
-        for _, r in con_foto:
-            etiqueta = f"{r['fecha_hora_fmt']} — {r['actividad']} ({r.get('producto_destino') or 'sin producto'})"
-            with st.expander(etiqueta, expanded=False):
+    st.markdown("##### ✏️ Corregir Registro / Ver Fotos del Día")
+    st.caption(f"Las fotos se conservan por **{DIAS_RETENCION_FOTOS} días** para auditoría y corrección; luego se limpian automáticamente.")
+
+    for idx_f, r in df_filtrado.iterrows():
+        ev_id = r.get("id")
+        etiqueta_id = ev_id if ev_id is not None else idx_f
+        act_actual = r.get("actividad") if r.get("actividad") in ("Trasilado", "Envasado") else "Trasilado"
+        prod_actual = _normalizar_opcion(str(r.get("producto_destino") or ""), PRODUCTOS_OPCIONES)
+        orig_actual = _normalizar_opcion(str(r.get("origen_detectado") or ""), ORIGENES_OPCIONES)
+        dest_actual = _normalizar_opcion(str(r.get("destino_detectado") or ""), DESTINOS_OPCIONES)
+        tiene_foto = bool(str(r.get("foto_path") or "").strip())
+
+        resumen_titulo = (
+            f"{r['fecha_hora_fmt']} — {act_actual} | "
+            f"{prod_actual or 'sin prod.'} ({orig_actual or '?'} → {dest_actual or '?'})"
+            f"{' · 🖼️' if tiene_foto else ''}"
+        )
+
+        with st.expander(resumen_titulo, expanded=False):
+            col_f_img, col_f_ed = st.columns([1, 1.8])
+
+            with col_f_img:
                 img_hist = _obtener_imagen_evento(supabase_client, r)
                 if img_hist:
-                    st.image(img_hist, width="stretch")
+                    st.image(img_hist, caption="Foto del evento", width="stretch")
                 else:
-                    st.warning("No se pudo recuperar la imagen desde Storage.")
+                    st.caption("Sin foto disponible (o ya limpiada tras 15 días).")
+
+            with col_f_ed:
+                with st.form(f"form_corregir_hist_{etiqueta_id}"):
+                    act_corr = st.selectbox(
+                        "Acción",
+                        ["Trasilado", "Envasado"],
+                        index=0 if act_actual == "Trasilado" else 1,
+                        key=f"corr_act_{etiqueta_id}",
+                    )
+                    prod_corr = st.selectbox(
+                        "Producto",
+                        PRODUCTOS_OPCIONES,
+                        index=PRODUCTOS_OPCIONES.index(prod_actual) if prod_actual in PRODUCTOS_OPCIONES else 0,
+                        key=f"corr_prod_{etiqueta_id}",
+                    )
+                    orig_corr = st.selectbox(
+                        "Origen",
+                        ORIGENES_OPCIONES,
+                        index=ORIGENES_OPCIONES.index(orig_actual) if orig_actual in ORIGENES_OPCIONES else 0,
+                        key=f"corr_orig_{etiqueta_id}",
+                    )
+                    dest_corr = st.selectbox(
+                        "Destino",
+                        DESTINOS_OPCIONES,
+                        index=DESTINOS_OPCIONES.index(dest_actual) if dest_actual in DESTINOS_OPCIONES else 0,
+                        key=f"corr_dest_{etiqueta_id}",
+                    )
+
+                    if st.form_submit_button("✏️ Guardar Corrección", type="primary"):
+                        cadena_corr = (
+                            f"{act_corr}: {orig_corr or '?'} → {dest_corr or '?'} ({prod_corr or '?'})"
+                        )
+                        corr_payload = {
+                            "actividad": act_corr,
+                            "cadena": cadena_corr,
+                            "origen_detectado": orig_corr or None,
+                            "destino_detectado": dest_corr or None,
+                            "producto_origen": prod_corr or None,
+                            "producto_destino": prod_corr or None,
+                            "origen_registro": "dashboard_corregido",
+                        }
+                        try:
+                            q_corr = supabase_client.table("eventos_transilado_envasado").update(corr_payload)
+                            if ev_id is not None:
+                                q_corr = q_corr.eq("id", ev_id).execute()
+                            else:
+                                q_corr = q_corr.eq("fecha_hora_evento", r["fecha_hora_evento"]).execute()
+                            st.success("✅ Registro corregido.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ Error al guardar corrección: {e}")
 
 
 # Control de acceso: permite abrir directo en modo operario (?rol=operario) o elegir desde la barra lateral
@@ -505,6 +605,8 @@ modo_acceso = st.sidebar.radio(
 if modo_acceso == "Operario (Solo Foto)":
     render_vista_solo_operario_foto(supabase)
     st.stop()
+
+limpiar_fotos_antiguas(supabase)
 
 
 def cargar_datos():
