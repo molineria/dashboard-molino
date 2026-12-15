@@ -149,23 +149,36 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
     }
 
 
-def _guardar_foto_en_memoria_y_storage(supabase_client, img_bytes: bytes, mime_type: str, evento_id=None) -> str | None:
-    """Guarda la foto en session_state para verla en el dashboard y, si existe bucket 'fotos-scada', intenta subirla."""
+def _subir_foto_storage(supabase_client, img_bytes: bytes, mime_type: str, ahora_ar: datetime) -> str:
+    """Sube la foto al bucket 'fotos-scada' y devuelve su ruta (foto_path)."""
+    ext = "png" if "png" in (mime_type or "").lower() else "jpg"
+    path = f"scada/{ahora_ar.strftime('%Y-%m-%d')}/{ahora_ar.strftime('%Y%m%d%H%M%S%f')}.{ext}"
+    supabase_client.storage.from_("fotos-scada").upload(
+        path,
+        img_bytes,
+        file_options={"content-type": mime_type or "image/jpeg", "upsert": "true"},
+    )
+    return path
+
+
+def _obtener_imagen_evento(supabase_client, fila: pd.Series):
+    """Devuelve bytes o URL de imagen desde session_state o desde Supabase Storage (foto_path)."""
+    ev_id = str(fila.get("id") or "")
     fotos_mem = st.session_state.setdefault("fotos_pendientes_mem", {})
-    clave_mem = str(evento_id) if evento_id is not None else datetime.now(TZ_AR).strftime("%Y%m%d%H%M%S%f")
-    fotos_mem[clave_mem] = img_bytes
+    if ev_id and ev_id in fotos_mem:
+        return fotos_mem[ev_id]
+
+    foto_path = str(fila.get("foto_path") or "").strip()
+    if not foto_path:
+        return None
 
     try:
-        ext = "png" if "png" in (mime_type or "").lower() else "jpg"
-        path = f"scada/{datetime.now(TZ_AR).strftime('%Y-%m-%d')}/{clave_mem}.{ext}"
-        supabase_client.storage.from_("fotos-scada").upload(
-            path,
-            img_bytes,
-            file_options={"content-type": mime_type or "image/jpeg", "upsert": "true"},
-        )
-        return path
+        img_bytes = supabase_client.storage.from_("fotos-scada").download(foto_path)
+        if ev_id:
+            fotos_mem[ev_id] = img_bytes
+        return img_bytes
     except Exception:
-        return None
+        return supabase_client.storage.from_("fotos-scada").get_public_url(foto_path)
 
 
 def render_vista_solo_operario_foto(supabase_client):
@@ -195,34 +208,35 @@ def render_vista_solo_operario_foto(supabase_client):
 
             if enviar:
                 ahora_ar = datetime.now(TZ_AR)
-                payload = {
-                    "fecha_hora_evento": ahora_ar.isoformat(),
-                    "actividad": actividad,
-                    "cadena": f"Pendiente ({actividad})",
-                    "origen_detectado": None,
-                    "destino_detectado": None,
-                    "producto_origen": None,
-                    "producto_destino": None,
-                    "origen_registro": "app_foto_pendiente",
-                }
+                mime_foto = foto.type or "image/jpeg"
                 try:
+                    foto_path = _subir_foto_storage(supabase_client, img_bytes, mime_foto, ahora_ar)
+                    payload = {
+                        "fecha_hora_evento": ahora_ar.isoformat(),
+                        "actividad": actividad,
+                        "cadena": f"Pendiente ({actividad})",
+                        "origen_detectado": None,
+                        "destino_detectado": None,
+                        "producto_origen": None,
+                        "producto_destino": None,
+                        "origen_registro": "app_foto_pendiente",
+                        "foto_path": foto_path,
+                    }
                     res_ins = supabase_client.table("eventos_transilado_envasado").insert(payload).execute()
                     ev_id = None
                     if res_ins.data and isinstance(res_ins.data, list) and "id" in res_ins.data[0]:
-                        ev_id = res_ins.data[0]["id"]
-                    _guardar_foto_en_memoria_y_storage(
-                        supabase_client,
-                        img_bytes,
-                        foto.type or "image/jpeg",
-                        evento_id=ev_id,
-                    )
+                        ev_id = str(res_ins.data[0]["id"])
+                    fotos_mem = st.session_state.setdefault("fotos_pendientes_mem", {})
+                    if ev_id:
+                        fotos_mem[ev_id] = img_bytes
+
                     st.session_state["ultimo_envio_operario"] = {
                         "hora": ahora_ar.strftime("%d/%m/%Y %H:%M"),
                         "actividad": actividad,
                     }
                     st.success(f"✅ Foto registrada como **{actividad}** pendiente ({ahora_ar.strftime('%H:%M')} hs).")
                 except Exception as e:
-                    st.error(f"❌ Error al guardar en Supabase: {e}")
+                    st.error(f"❌ Error al guardar foto o registro en Supabase: {e}")
 
     ultimo = st.session_state.get("ultimo_envio_operario")
     if ultimo:
@@ -265,13 +279,13 @@ def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str 
     df_ev["fecha_hora_fmt"] = dt_ar.dt.strftime("%d/%m/%Y %H:%M")
 
     df_pend = df_ev[df_ev.apply(_es_evento_pendiente, axis=1)].copy()
+    fotos_mem = st.session_state.setdefault("fotos_pendientes_mem", {})
 
     st.markdown("#### 📌 Actividades Pendientes de Completar")
     if df_pend.empty:
         st.success("No hay actividades pendientes por completar.")
     else:
         st.caption(f"Hay **{len(df_pend)}** actividad(es) pendiente(s). Completá Producto, Origen y Destino para cerrarlas.")
-        fotos_mem = st.session_state.get("fotos_pendientes_mem", {})
 
         for idx, fila in df_pend.iterrows():
             ev_id = fila.get("id")
@@ -281,11 +295,12 @@ def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str 
 
             with st.expander(titulo_exp, expanded=(idx == df_pend.index[0])):
                 col_img, col_form = st.columns([1, 1.8])
-                img_bytes_guardada = fotos_mem.get(str(ev_id))
+                img_fuente = _obtener_imagen_evento(supabase_client, fila)
+                img_bytes_ia = img_fuente if isinstance(img_fuente, (bytes, bytearray)) else None
 
                 with col_img:
-                    if img_bytes_guardada:
-                        st.image(img_bytes_guardada, caption="Foto del evento", width="stretch")
+                    if img_fuente:
+                        st.image(img_fuente, caption="Foto del evento", width="stretch")
                     else:
                         foto_revisar = st.file_uploader(
                             "Adjuntar / ver foto para extraer datos",
@@ -293,14 +308,15 @@ def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str 
                             key=f"foto_pend_{etiqueta_id}",
                         )
                         if foto_revisar is not None:
-                            img_bytes_guardada = foto_revisar.getvalue()
-                            fotos_mem[str(ev_id)] = img_bytes_guardada
-                            st.image(img_bytes_guardada, caption="Foto cargada", width="stretch")
+                            img_bytes_ia = foto_revisar.getvalue()
+                            if ev_id is not None:
+                                fotos_mem[str(ev_id)] = img_bytes_ia
+                            st.image(img_bytes_ia, caption="Foto cargada", width="stretch")
 
-                    if img_bytes_guardada and st.button("✨ Extraer con foto (IA)", key=f"btn_ia_{etiqueta_id}"):
+                    if img_bytes_ia and st.button("✨ Extraer con foto (IA)", key=f"btn_ia_{etiqueta_id}"):
                         with st.spinner("Leyendo captura..."):
                             try:
-                                leido = analizar_foto_scada_actividad(img_bytes_guardada, "image/jpeg")
+                                leido = analizar_foto_scada_actividad(img_bytes_ia, "image/jpeg")
                                 st.session_state[f"sug_pend_{etiqueta_id}"] = leido
                                 st.rerun()
                             except Exception as e:
@@ -435,6 +451,20 @@ def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str 
             "origen_registro": "Estado / Vía",
         },
     )
+
+    con_foto = [
+        (_, r) for _, r in df_filtrado.iterrows() if str(r.get("foto_path") or "").strip()
+    ]
+    if con_foto:
+        st.markdown("##### 🖼️ Fotos del día seleccionado")
+        for _, r in con_foto:
+            etiqueta = f"{r['fecha_hora_fmt']} — {r['actividad']} ({r.get('producto_destino') or 'sin producto'})"
+            with st.expander(etiqueta, expanded=False):
+                img_hist = _obtener_imagen_evento(supabase_client, r)
+                if img_hist:
+                    st.image(img_hist, width="stretch")
+                else:
+                    st.warning("No se pudo recuperar la imagen desde Storage.")
 
 
 # Control de acceso: permite abrir directo en modo operario (?rol=operario) o elegir desde la barra lateral
