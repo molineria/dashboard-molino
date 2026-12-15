@@ -288,6 +288,184 @@ def _es_evento_pendiente(row: pd.Series) -> bool:
     return sin_orig and sin_dest and sin_prod
 
 
+def _clasificar_receta_aumax(receta_val) -> str:
+    """Clasifica una receta de Aumax como 'pan', 'pasta' o 'otro' (prioridad Aumax)."""
+    texto = str(receta_val or "").strip().upper()
+    if not texto or texto == "0" or texto == "NONE" or texto == "NAN":
+        return "otro"
+    if texto.startswith("H_PAN") or "_PAN_" in texto or texto.endswith("_PAN"):
+        return "pan"
+    if texto.startswith("H_PASTA") or "_PASTA_" in texto or texto.endswith("_PASTA"):
+        return "pasta"
+    return "otro"
+
+
+def calcular_desglose_3x0_por_fecha(
+    supabase_client,
+    fechas_iso: list[str],
+) -> tuple[dict[str, dict[str, float]], pd.DataFrame]:
+    """
+    Calcula por fecha (inicio_sab / fecha_corte) los kilos de balanza 3/0 para 'pan' y 'pasta'
+    priorizando siempre los tramos de public.aumax_diferencia_receta (receta_anterior -> diff_blz_3x0).
+    También devuelve el DataFrame de tramos consultados para control/cruce con operarios.
+    """
+    resumen = {
+        f: {
+            "pan_3x0": 0.0,
+            "pasta_3x0": 0.0,
+            "otro_3x0": 0.0,
+            "tramos_total": 0,
+            "tramos_sin_receta": 0,
+        }
+        for f in fechas_iso
+    }
+
+    if not fechas_iso:
+        return resumen, pd.DataFrame()
+
+    fechas_unicas = sorted(set(str(f) for f in fechas_iso if f))
+    fecha_min = min(fechas_unicas)
+    fecha_max = max(fechas_unicas)
+
+    try:
+        q_dif = (
+            supabase_client.table("aumax_diferencia_receta")
+            .select(
+                "inicio_sab, fecha_evento_anterior, fecha_evento_actual, "
+                "receta_anterior, receta_actual, silo_anterior, silo_actual, diff_blz_3x0"
+            )
+            .gte("inicio_sab", fecha_min)
+            .lte("inicio_sab", fecha_max)
+            .order("fecha_evento_anterior", desc=False)
+            .limit(2000)
+            .execute()
+        )
+        df_dif = pd.DataFrame(q_dif.data or [])
+    except Exception:
+        df_dif = pd.DataFrame()
+
+    if df_dif.empty:
+        return resumen, df_dif
+
+    df_dif["inicio_sab_str"] = df_dif["inicio_sab"].astype(str)
+    df_dif["diff_blz_3x0_num"] = pd.to_numeric(df_dif.get("diff_blz_3x0", 0), errors="coerce").fillna(0.0)
+    df_dif["tipo_aumax"] = df_dif["receta_anterior"].apply(_clasificar_receta_aumax)
+
+    for fecha_str, grupo in df_dif.groupby("inicio_sab_str"):
+        if fecha_str not in resumen:
+            resumen[fecha_str] = {
+                "pan_3x0": 0.0,
+                "pasta_3x0": 0.0,
+                "otro_3x0": 0.0,
+                "tramos_total": 0,
+                "tramos_sin_receta": 0,
+            }
+        pan_kg = float(grupo.loc[grupo["tipo_aumax"] == "pan", "diff_blz_3x0_num"].sum())
+        pasta_kg = float(grupo.loc[grupo["tipo_aumax"] == "pasta", "diff_blz_3x0_num"].sum())
+        otro_kg = float(grupo.loc[grupo["tipo_aumax"] == "otro", "diff_blz_3x0_num"].sum())
+        sin_rec = int((grupo["tipo_aumax"] == "otro").sum())
+
+        resumen[fecha_str]["pan_3x0"] = pan_kg
+        resumen[fecha_str]["pasta_3x0"] = pasta_kg
+        resumen[fecha_str]["otro_3x0"] = otro_kg
+        resumen[fecha_str]["tramos_total"] = int(len(grupo))
+        resumen[fecha_str]["tramos_sin_receta"] = sin_rec
+
+    return resumen, df_dif
+
+
+def render_control_cruce_operarios(supabase_client, fecha_iso: str, df_tramos_dia: pd.DataFrame, resumen_dia: dict):
+    """Muestra cruce de control con eventos de operarios y cargas manuales sin pisar la prioridad Aumax."""
+    with st.expander("🔎 Control y Cruce con Operarios / Balanza 3x0 (Prioridad Aumax)", expanded=False):
+        pan_aumax = resumen_dia.get("pan_3x0", 0.0)
+        pasta_aumax = resumen_dia.get("pasta_3x0", 0.0)
+        otro_aumax = resumen_dia.get("otro_3x0", 0.0)
+        tramos_tot = resumen_dia.get("tramos_total", 0)
+        tramos_sin_rec = resumen_dia.get("tramos_sin_receta", 0)
+
+        st.caption(
+            f"Tramos Aumax en la fecha: **{tramos_tot}** "
+            f"(sin receta explícita / '0': **{tramos_sin_rec}**, kg en tramos 'otro': **{fmt_kg(otro_aumax)}**)."
+        )
+
+        # Eventos de operarios en el día
+        prods_ev = []
+        try:
+            inicio_dia_ar = datetime.strptime(f"{fecha_iso} 00:00:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_AR)
+            fin_dia_ar = inicio_dia_ar + timedelta(days=1)
+            res_ev = (
+                supabase_client.table("eventos_transilado_envasado")
+                .select("fecha_hora_evento, actividad, producto_destino, origen_detectado, destino_detectado, origen_registro")
+                .gte("fecha_hora_evento", inicio_dia_ar.isoformat())
+                .lt("fecha_hora_evento", fin_dia_ar.isoformat())
+                .order("fecha_hora_evento", desc=False)
+                .execute()
+            )
+            df_ev_dia = pd.DataFrame(res_ev.data or [])
+            if not df_ev_dia.empty and "producto_destino" in df_ev_dia.columns:
+                prods_ev = sorted(
+                    [
+                        str(p).strip()
+                        for p in df_ev_dia["producto_destino"].dropna().unique().tolist()
+                        if str(p).strip()
+                    ]
+                )
+        except Exception:
+            df_ev_dia = pd.DataFrame()
+
+        # Carga manual del día (si existe)
+        kg_pan_man = 0.0
+        kg_pasta_man = 0.0
+        try:
+            res_man = (
+                supabase_client.table("produccion_cargas_manuales")
+                .select("kg_pan, kg_pasta")
+                .eq("fecha", fecha_iso)
+                .limit(1)
+                .execute()
+            )
+            if res_man.data:
+                kg_pan_man = float(pd.to_numeric(res_man.data[0].get("kg_pan"), errors="coerce") or 0.0)
+                kg_pasta_man = float(pd.to_numeric(res_man.data[0].get("kg_pasta"), errors="coerce") or 0.0)
+        except Exception:
+            pass
+
+        c_c1, c_c2, c_c3 = st.columns(3)
+        c_c1.metric("Aumax 3/0 Pan vs Carga Manual", f"{int(round(pan_aumax)):,} kg", f"Manual: {int(round(kg_pan_man)):,} kg")
+        c_c2.metric("Aumax 3/0 Pasta vs Carga Manual", f"{int(round(pasta_aumax)):,} kg", f"Manual: {int(round(kg_pasta_man)):,} kg")
+        c_c3.metric("Productos Registrados Operario", ", ".join(prods_ev) if prods_ev else "Sin eventos")
+
+        if not df_tramos_dia.empty:
+            df_t_ver = df_tramos_dia[df_tramos_dia["inicio_sab_str"] == fecha_iso].copy()
+            if not df_t_ver.empty:
+                df_t_ver["diff_blz_3x0_num"] = df_t_ver["diff_blz_3x0_num"].round(0).astype(int)
+                cols_t = [
+                    c
+                    for c in [
+                        "fecha_evento_anterior",
+                        "fecha_evento_actual",
+                        "receta_anterior",
+                        "receta_actual",
+                        "tipo_aumax",
+                        "diff_blz_3x0_num",
+                    ]
+                    if c in df_t_ver.columns
+                ]
+                st.dataframe(
+                    df_t_ver[cols_t],
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "fecha_evento_anterior": "Inicio Tramo",
+                        "fecha_evento_actual": "Fin Tramo",
+                        "receta_anterior": "Receta Tramo",
+                        "receta_actual": "Receta Siguiente",
+                        "tipo_aumax": "Clasificación Aumax",
+                        "diff_blz_3x0_num": st.column_config.NumberColumn("3x0 Tramo (kg)", format="%d"),
+                    },
+                )
+
+
 def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str | None = None):
     """Gestiona actividades pendientes (con producto, origen y destino) y muestra el historial por día."""
     st.subheader("🔄 Trasilados y Envasados — Actividades Pendientes e Historial")
@@ -865,21 +1043,43 @@ def render_seccion_aumax(supabase_client):
         )
         fecha_sel_corte = fecha_sel_corte_dt.isoformat()
 
+        resumen_3x0_map, df_tramos_rango = calcular_desglose_3x0_por_fecha(
+            supabase_client,
+            [fecha_sel_corte],
+        )
+        resumen_dia = resumen_3x0_map.get(
+            fecha_sel_corte,
+            {"pan_3x0": 0.0, "pasta_3x0": 0.0, "otro_3x0": 0.0, "tramos_total": 0, "tramos_sin_receta": 0},
+        )
+
         df_corte_filtrado = df_corte_disp[df_corte_disp["fecha_corte"] == fecha_sel_corte].copy()
 
+        # Se elimina "receta_hab" ("Receta Habilitada") y se incorporan "kg_3x0_pan" y "kg_3x0_pasta" desde Aumax
         cols_c = [
             "fecha_corte",
-            "receta_hab",
             "kg_dia_trigo",
             "kg_dia_3x0",
+            "kg_3x0_pan",
+            "kg_3x0_pasta",
             "kg_dia_4x0",
             "kg_dia_semolin",
             "kg_dia_afrechillo",
         ]
-        cols_ok = [c for c in cols_c if c in df_corte_filtrado.columns]
 
         if not df_corte_filtrado.empty:
-            for col_kg in ["kg_dia_trigo", "kg_dia_3x0", "kg_dia_4x0", "kg_dia_semolin", "kg_dia_afrechillo"]:
+            df_corte_filtrado["kg_3x0_pan"] = resumen_dia["pan_3x0"]
+            df_corte_filtrado["kg_3x0_pasta"] = resumen_dia["pasta_3x0"]
+
+            cols_ok = [c for c in cols_c if c in df_corte_filtrado.columns]
+            for col_kg in [
+                "kg_dia_trigo",
+                "kg_dia_3x0",
+                "kg_3x0_pan",
+                "kg_3x0_pasta",
+                "kg_dia_4x0",
+                "kg_dia_semolin",
+                "kg_dia_afrechillo",
+            ]:
                 if col_kg in df_corte_filtrado.columns:
                     df_corte_filtrado[col_kg] = (
                         pd.to_numeric(df_corte_filtrado[col_kg], errors="coerce").fillna(0).round(0).astype(int)
@@ -891,14 +1091,16 @@ def render_seccion_aumax(supabase_client):
                 hide_index=True,
                 column_config={
                     "fecha_corte": "Fecha Corte",
-                    "receta_hab": "Receta Habilitada",
                     "kg_dia_trigo": st.column_config.NumberColumn("Trigo (kg)", format="%d"),
                     "kg_dia_3x0": st.column_config.NumberColumn("3x0 (kg)", format="%d"),
+                    "kg_3x0_pan": st.column_config.NumberColumn("3/0 Pan (kg)", format="%d"),
+                    "kg_3x0_pasta": st.column_config.NumberColumn("3/0 Pasta (kg)", format="%d"),
                     "kg_dia_4x0": st.column_config.NumberColumn("4x0 (kg)", format="%d"),
                     "kg_dia_semolin": st.column_config.NumberColumn("Semolín B5 (kg)", format="%d"),
                     "kg_dia_afrechillo": st.column_config.NumberColumn("Afrechillo (kg)", format="%d"),
                 },
             )
+            render_control_cruce_operarios(supabase_client, fecha_sel_corte, df_tramos_rango, resumen_dia)
         else:
             st.info(f"Sin corte registrado para el {fecha_sel_corte_dt.strftime('%d/%m/%Y')}.")
     else:
