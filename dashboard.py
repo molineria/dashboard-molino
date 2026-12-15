@@ -281,113 +281,139 @@ def render_historial_trasilado_envasado(supabase_client, fecha_defecto_iso: str 
     df_pend = df_ev[df_ev.apply(_es_evento_pendiente, axis=1)].copy()
     fotos_mem = st.session_state.setdefault("fotos_pendientes_mem", {})
 
-    st.markdown("#### 📌 Actividades Pendientes de Completar")
-    if df_pend.empty:
-        st.success("No hay actividades pendientes por completar.")
-    else:
-        st.caption(f"Hay **{len(df_pend)}** actividad(es) pendiente(s). Completá Producto, Origen y Destino para cerrarlas.")
-
-        for idx, fila in df_pend.iterrows():
-            ev_id = fila.get("id")
-            etiqueta_id = ev_id if ev_id is not None else idx
-            act_actual = fila.get("actividad") if fila.get("actividad") in ("Trasilado", "Envasado") else "Trasilado"
-            titulo_exp = f"⏳ {act_actual} · {fila['fecha_hora_fmt']} hs (ID: {etiqueta_id})"
-
-            with st.expander(titulo_exp, expanded=(idx == df_pend.index[0])):
-                col_img, col_form = st.columns([1, 1.8])
-                img_fuente = _obtener_imagen_evento(supabase_client, fila)
-                img_bytes_ia = img_fuente if isinstance(img_fuente, (bytes, bytearray)) else None
-
-                with col_img:
-                    if img_fuente:
-                        st.image(img_fuente, caption="Foto del evento", width="stretch")
-                    else:
-                        foto_revisar = st.file_uploader(
-                            "Adjuntar / ver foto para extraer datos",
-                            type=["jpg", "jpeg", "png"],
-                            key=f"foto_pend_{etiqueta_id}",
-                        )
-                        if foto_revisar is not None:
-                            img_bytes_ia = foto_revisar.getvalue()
-                            if ev_id is not None:
-                                fotos_mem[str(ev_id)] = img_bytes_ia
-                            st.image(img_bytes_ia, caption="Foto cargada", width="stretch")
-
-                    if img_bytes_ia and st.button("✨ Extraer con foto (IA)", key=f"btn_ia_{etiqueta_id}"):
-                        with st.spinner("Leyendo captura..."):
-                            try:
-                                leido = analizar_foto_scada_actividad(img_bytes_ia, "image/jpeg")
-                                st.session_state[f"sug_pend_{etiqueta_id}"] = leido
-                                st.rerun()
-                            except Exception as e:
-                                st.warning(f"No se pudo leer automáticamente: {e}")
-
-                sug = st.session_state.get(f"sug_pend_{etiqueta_id}") or {}
-                prod_ini = _normalizar_opcion(
-                    str(sug.get("producto_destino") or fila.get("producto_destino") or ""),
-                    PRODUCTOS_OPCIONES,
+    total_pend = len(df_pend)
+    with st.expander(
+        f"📌 Actividades Pendientes de Completar ({total_pend}) — Clic para desplegar",
+        expanded=False,
+    ):
+        if df_pend.empty:
+            st.success("No hay actividades pendientes por completar.")
+        else:
+            c_lim, c_act = st.columns([1, 1])
+            with c_lim:
+                limite_ver = st.selectbox(
+                    "Mostrar cantidad",
+                    [5, 10, 20, total_pend] if total_pend > 20 else [5, 10, total_pend],
+                    index=0,
+                    key="limite_pendientes_ver",
                 )
-                orig_ini = _normalizar_opcion(
-                    str(sug.get("origen_detectado") or fila.get("origen_detectado") or ""),
-                    ORIGENES_OPCIONES,
+            with c_act:
+                filtro_pend_act = st.selectbox(
+                    "Filtrar acción pendiente",
+                    ["Todas", "Trasilado", "Envasado"],
+                    key="filtro_pend_act",
                 )
-                dest_ini = _normalizar_opcion(
-                    str(sug.get("destino_detectado") or fila.get("destino_detectado") or ""),
-                    DESTINOS_OPCIONES,
-                )
-                act_ini = sug.get("actividad") if sug.get("actividad") in ("Trasilado", "Envasado") else act_actual
 
-                with col_form:
-                    with st.form(f"form_resolver_pend_{etiqueta_id}"):
-                        actividad_sel = st.selectbox(
-                            "Acción",
-                            ["Trasilado", "Envasado"],
-                            index=0 if act_ini == "Trasilado" else 1,
-                            key=f"act_pend_{etiqueta_id}",
-                        )
-                        producto_sel = st.selectbox(
-                            "Producto",
-                            PRODUCTOS_OPCIONES,
-                            index=PRODUCTOS_OPCIONES.index(prod_ini) if prod_ini in PRODUCTOS_OPCIONES else 0,
-                            key=f"prod_pend_{etiqueta_id}",
-                        )
-                        origen_sel = st.selectbox(
-                            "Origen",
-                            ORIGENES_OPCIONES,
-                            index=ORIGENES_OPCIONES.index(orig_ini) if orig_ini in ORIGENES_OPCIONES else 0,
-                            key=f"orig_pend_{etiqueta_id}",
-                        )
-                        destino_sel = st.selectbox(
-                            "Destino",
-                            DESTINOS_OPCIONES,
-                            index=DESTINOS_OPCIONES.index(dest_ini) if dest_ini in DESTINOS_OPCIONES else 0,
-                            key=f"dest_pend_{etiqueta_id}",
-                        )
+            df_pend_vista = df_pend.copy()
+            if filtro_pend_act != "Todas":
+                df_pend_vista = df_pend_vista[df_pend_vista["actividad"] == filtro_pend_act].copy()
 
-                        if st.form_submit_button("💾 Guardar Detalle y Marcar Resuelto", type="primary"):
-                            cadena_resumen = (
-                                f"{actividad_sel}: {origen_sel or '?'} → {destino_sel or '?'} ({producto_sel or '?'})"
+            df_pend_vista = df_pend_vista.head(int(limite_ver))
+            st.caption(
+                f"Mostrando **{len(df_pend_vista)}** de **{total_pend}** pendiente(s). Completá Producto, Origen y Destino para cerrarlas."
+            )
+
+            for idx, fila in df_pend_vista.iterrows():
+                ev_id = fila.get("id")
+                etiqueta_id = ev_id if ev_id is not None else idx
+                act_actual = fila.get("actividad") if fila.get("actividad") in ("Trasilado", "Envasado") else "Trasilado"
+                titulo_exp = f"⏳ {act_actual} · {fila['fecha_hora_fmt']} hs (ID: {etiqueta_id})"
+
+                with st.expander(titulo_exp, expanded=False):
+                    col_img, col_form = st.columns([1, 1.8])
+                    img_fuente = _obtener_imagen_evento(supabase_client, fila)
+                    img_bytes_ia = img_fuente if isinstance(img_fuente, (bytes, bytearray)) else None
+
+                    with col_img:
+                        if img_fuente:
+                            st.image(img_fuente, caption="Foto del evento", width="stretch")
+                        else:
+                            foto_revisar = st.file_uploader(
+                                "Adjuntar / ver foto para extraer datos",
+                                type=["jpg", "jpeg", "png"],
+                                key=f"foto_pend_{etiqueta_id}",
                             )
-                            update_payload = {
-                                "actividad": actividad_sel,
-                                "cadena": cadena_resumen,
-                                "origen_detectado": origen_sel or None,
-                                "destino_detectado": destino_sel or None,
-                                "producto_origen": producto_sel or None,
-                                "producto_destino": producto_sel or None,
-                                "origen_registro": "dashboard_resuelto",
-                            }
-                            try:
-                                query = supabase_client.table("eventos_transilado_envasado").update(update_payload)
+                            if foto_revisar is not None:
+                                img_bytes_ia = foto_revisar.getvalue()
                                 if ev_id is not None:
-                                    query = query.eq("id", ev_id).execute()
-                                else:
-                                    query = query.eq("fecha_hora_evento", fila["fecha_hora_evento"]).execute()
-                                st.session_state.pop(f"sug_pend_{etiqueta_id}", None)
-                                st.success("✅ Actividad actualizada.")
-                                st.rerun()
-                            except Exception as e:
-                                st.error(f"❌ Error al actualizar actividad: {e}")
+                                    fotos_mem[str(ev_id)] = img_bytes_ia
+                                st.image(img_bytes_ia, caption="Foto cargada", width="stretch")
+
+                        if img_bytes_ia and st.button("✨ Extraer con foto (IA)", key=f"btn_ia_{etiqueta_id}"):
+                            with st.spinner("Leyendo captura..."):
+                                try:
+                                    leido = analizar_foto_scada_actividad(img_bytes_ia, "image/jpeg")
+                                    st.session_state[f"sug_pend_{etiqueta_id}"] = leido
+                                    st.rerun()
+                                except Exception as e:
+                                    st.warning(f"No se pudo leer automáticamente: {e}")
+
+                    sug = st.session_state.get(f"sug_pend_{etiqueta_id}") or {}
+                    prod_ini = _normalizar_opcion(
+                        str(sug.get("producto_destino") or fila.get("producto_destino") or ""),
+                        PRODUCTOS_OPCIONES,
+                    )
+                    orig_ini = _normalizar_opcion(
+                        str(sug.get("origen_detectado") or fila.get("origen_detectado") or ""),
+                        ORIGENES_OPCIONES,
+                    )
+                    dest_ini = _normalizar_opcion(
+                        str(sug.get("destino_detectado") or fila.get("destino_detectado") or ""),
+                        DESTINOS_OPCIONES,
+                    )
+                    act_ini = sug.get("actividad") if sug.get("actividad") in ("Trasilado", "Envasado") else act_actual
+
+                    with col_form:
+                        with st.form(f"form_resolver_pend_{etiqueta_id}"):
+                            actividad_sel = st.selectbox(
+                                "Acción",
+                                ["Trasilado", "Envasado"],
+                                index=0 if act_ini == "Trasilado" else 1,
+                                key=f"act_pend_{etiqueta_id}",
+                            )
+                            producto_sel = st.selectbox(
+                                "Producto",
+                                PRODUCTOS_OPCIONES,
+                                index=PRODUCTOS_OPCIONES.index(prod_ini) if prod_ini in PRODUCTOS_OPCIONES else 0,
+                                key=f"prod_pend_{etiqueta_id}",
+                            )
+                            origen_sel = st.selectbox(
+                                "Origen",
+                                ORIGENES_OPCIONES,
+                                index=ORIGENES_OPCIONES.index(orig_ini) if orig_ini in ORIGENES_OPCIONES else 0,
+                                key=f"orig_pend_{etiqueta_id}",
+                            )
+                            destino_sel = st.selectbox(
+                                "Destino",
+                                DESTINOS_OPCIONES,
+                                index=DESTINOS_OPCIONES.index(dest_ini) if dest_ini in DESTINOS_OPCIONES else 0,
+                                key=f"dest_pend_{etiqueta_id}",
+                            )
+
+                            if st.form_submit_button("💾 Guardar Detalle y Marcar Resuelto", type="primary"):
+                                cadena_resumen = (
+                                    f"{actividad_sel}: {origen_sel or '?'} → {destino_sel or '?'} ({producto_sel or '?'})"
+                                )
+                                update_payload = {
+                                    "actividad": actividad_sel,
+                                    "cadena": cadena_resumen,
+                                    "origen_detectado": origen_sel or None,
+                                    "destino_detectado": destino_sel or None,
+                                    "producto_origen": producto_sel or None,
+                                    "producto_destino": producto_sel or None,
+                                    "origen_registro": "dashboard_resuelto",
+                                }
+                                try:
+                                    query = supabase_client.table("eventos_transilado_envasado").update(update_payload)
+                                    if ev_id is not None:
+                                        query = query.eq("id", ev_id).execute()
+                                    else:
+                                        query = query.eq("fecha_hora_evento", fila["fecha_hora_evento"]).execute()
+                                    st.session_state.pop(f"sug_pend_{etiqueta_id}", None)
+                                    st.success("✅ Actividad actualizada.")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"❌ Error al actualizar actividad: {e}")
 
     st.divider()
     st.markdown("#### 📋 Historial Diario Registrado")
