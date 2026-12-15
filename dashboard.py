@@ -1034,6 +1034,23 @@ try:
     ])
 
     with tab_diario:
+        COLORES_PRODUCTOS = {
+            "H000": "#636EFA",
+            "H0000": "#00CC96",
+            "SEMOLIN": "#AB63FA",
+            "SUBPRODUCTO": "#FFA15A",
+            "HARINA TAPERA": "#19D3F3",
+            "SEM/FINO/GRUESO": "#FF6692",
+        }
+        ORDEN_PRODUCTOS = [
+            "H000",
+            "H0000",
+            "SEMOLIN",
+            "SUBPRODUCTO",
+            "HARINA TAPERA",
+            "SEM/FINO/GRUESO",
+        ]
+
         if not df_cabecera.empty:
             df_cabecera = df_cabecera[df_cabecera["fecha"] >= "2026-11-10"].copy()
 
@@ -1079,11 +1096,38 @@ try:
                 df_t.columns = ["Turno", "Responsable", "Hs. Marcha Netas", "Kgs Producidos", "% Extracción"]
                 st.dataframe(df_t, hide_index=True, width="stretch")
 
+                st.subheader("🛑 Paradas por Turno (Horas)")
+                if not df_paradas.empty and "registro_id" in df_paradas.columns:
+                    df_par_dia = df_paradas[df_paradas["registro_id"].isin(ids_dia)].copy()
+                    if not df_par_dia.empty:
+                        df_par_dia = df_par_dia.merge(
+                            df_fecha[["id", "turno", "orden"]],
+                            left_on="registro_id",
+                            right_on="id",
+                            how="inner",
+                        )
+                        df_par_dia = df_par_dia.sort_values(by=["orden", "registro_id"])
+                        df_par_resumen = df_par_dia[["turno", "motivo", "horas_parada"]].copy()
+                        df_par_resumen.columns = ["Turno", "Motivo", "Horas de Parada"]
+                        st.dataframe(df_par_resumen, hide_index=True, width="stretch")
+                    else:
+                        st.info("No se registraron paradas de planta en este día.")
+                else:
+                    st.info("No se registraron paradas de planta en este día.")
+
             with col_res_der:
                 st.subheader("📦 Acumulado por Producto en el Día (Kg)")
                 if not df_prod_dia.empty:
                     df_acum = df_prod_dia.groupby("producto", as_index=False)["cantidad_kg"].sum()
-                    fig_d = px.bar(df_acum, x="producto", y="cantidad_kg", text="cantidad_kg", color="producto")
+                    fig_d = px.bar(
+                        df_acum,
+                        x="producto",
+                        y="cantidad_kg",
+                        text="cantidad_kg",
+                        color="producto",
+                        color_discrete_map=COLORES_PRODUCTOS,
+                        category_orders={"producto": ORDEN_PRODUCTOS},
+                    )
                     fig_d.update_traces(texttemplate="%{text:,.0f} kg", textposition="outside")
                     fig_d.update_layout(showlegend=False)
                     st.plotly_chart(fig_d, width="stretch")
@@ -1112,7 +1156,15 @@ try:
             with col_l:
                 st.subheader("📦 Producción del Turno (Kg)")
                 if not df_p_act.empty:
-                    fig_b = px.bar(df_p_act, x="producto", y="cantidad_kg", text="cantidad_kg", color="producto")
+                    fig_b = px.bar(
+                        df_p_act,
+                        x="producto",
+                        y="cantidad_kg",
+                        text="cantidad_kg",
+                        color="producto",
+                        color_discrete_map=COLORES_PRODUCTOS,
+                        category_orders={"producto": ORDEN_PRODUCTOS},
+                    )
                     fig_b.update_traces(texttemplate="%{text:,.0f} kg", textposition="outside")
                     st.plotly_chart(fig_b, width="stretch")
                 else:
@@ -1120,7 +1172,14 @@ try:
             with col_r:
                 st.subheader("📊 Distribución Porcentual (%)")
                 if not df_p_act.empty:
-                    fig_t = px.pie(df_p_act, names="producto", values="porcentaje", hole=0.4)
+                    fig_t = px.pie(
+                        df_p_act,
+                        names="producto",
+                        values="porcentaje",
+                        color="producto",
+                        color_discrete_map=COLORES_PRODUCTOS,
+                        hole=0.4,
+                    )
                     st.plotly_chart(fig_t, width="stretch")
                 else:
                     st.info("No hay porcentajes registrados para este turno.")
