@@ -104,7 +104,7 @@ def analizar_foto_scada_actividad(image_bytes: bytes, mime_type: str = "image/jp
         "Si es posible, mapeá los valores a estas listas exactas:\n"
         "- productos: ['pan', 'pasta', 'semolin', '4/0', 'Tapera', 'Entera']\n"
         "- origenes: ['silo 1', 'silo 2', 'silo 3', 'silo 4', 'silo 5', 'silo 6', 'silo 7']\n"
-        "- destinos: ['silo de envase 1y2 pan', 'silo de envase 1 y 2 pasta', 'envasadora', 'premezcla']\n"
+        "- destinos: ['silo de envase 1 pan', 'silo de envase 2 pan', 'silo de envase 1 pasta', 'silo de envase 2 pasta', 'envasadora', 'premezcla']\n"
         "Ignorá el estado de marcha/arranque y no calcules kilos. "
         "Devolvé SOLO un JSON válido con las claves exactas: "
         "actividad, cadena, origen_detectado, destino_detectado, producto_origen, producto_destino."
